@@ -170,7 +170,7 @@ The number of signals before a hard kill can be configured with the `--hardkill-
 * `--ack-type` - Type of acknowledgement. This parameter is used to set when to acknowledge the task. Possible values are `when_received`, `when_executed`, `when_saved`, `manual`. Default is `when_saved`.
 * `--max-tasks-per-child` - maximum number of tasks to be executed by a single worker process before restart.
 * `--max-fails` - Maximum number of child process exits.
-* `--shutdown-timeout` - maximum amount of time for graceful broker's shutdown in seconds (default 5).
+* `--shutdown-timeout` - maximum amount of time for graceful broker's shutdown in seconds (default 5). A worker process that is still running 1 second after this timeout, for example because the broker left a non-daemon thread behind, is terminated, so the process manager can restart it.
 * `--wait-tasks-timeout` - if cannot read new messages from the broker or maximum number of tasks is reached, worker will wait for all current tasks to finish. This parameter sets the maximum amount of time to wait until shutdown.
 * `--hardkill-count` - Number of termination signals to the main process before performing a hardkill.
 
