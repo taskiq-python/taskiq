@@ -65,7 +65,7 @@ Parameters:
 To enable this source, just add it to the list of sources:
 
 ```python
-from taskiq.scheduler import TaskiqScheduler
+from taskiq import TaskiqScheduler
 from taskiq.schedule_sources import LabelScheduleSource
 
 broker = ...
@@ -90,7 +90,7 @@ To use this source you need to install `taskiq-nats` package.
 
 ```python
 from taskiq_nats import NATSKeyValueScheduleSource
-from taskiq.scheduler import TaskiqScheduler
+from taskiq import TaskiqScheduler
 
 
 broker = ...
