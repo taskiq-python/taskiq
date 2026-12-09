@@ -291,13 +291,11 @@ class Receiver:
         kwargs = {}
         if dependency_graph:
             # Create a context for dependency resolving.
-            broker_ctx = self.broker.custom_dependency_context
-            broker_ctx.update(
-                {
-                    Context: Context(message, self.broker, ack_controller),
-                    TaskiqState: self.broker.state,
-                },
-            )
+            broker_ctx = {
+                **self.broker.custom_dependency_context,
+                Context: Context(message, self.broker, ack_controller),
+                TaskiqState: self.broker.state,
+            }
             dep_ctx = dependency_graph.async_ctx(
                 broker_ctx,
                 self.broker.dependency_overrides or None,
@@ -486,6 +484,8 @@ class Receiver:
                     ),
                 )
                 state.owns_delivery_slot = False
+                # The next broker read may stay idle indefinitely.
+                del message
         finally:
             logger.info("Stopping prefetching messages...")
             with anyio.CancelScope(shield=True):
@@ -547,6 +547,15 @@ class Receiver:
         finish_waiter: asyncio.Task[bool],
     ) -> bool:
         """Acquire one delivery-admission slot unless shutdown wins the race."""
+        if not self.sem_prefetch.locked():
+            # asyncio.Semaphore.acquire() does not suspend when capacity is available.
+            await self.sem_prefetch.acquire()
+            if finish_event.is_set():
+                self.sem_prefetch.release()
+                return False
+            state.owns_delivery_slot = True
+            return True
+
         acquire_task = asyncio.create_task(self.sem_prefetch.acquire())
         try:
             await asyncio.wait(
@@ -697,6 +706,8 @@ class Receiver:
                         owns_delivery_slot=started_callback.owns_delivery_slot,
                     ),
                 )
+                # The active set now owns the callback. Drop the idle runner's copies.
+                del queued_message, started_callback
 
             except asyncio.CancelledError:
                 break

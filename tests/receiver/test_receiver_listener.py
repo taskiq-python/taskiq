@@ -1,10 +1,13 @@
 import asyncio
+import gc
 import logging
 import unittest.mock
+import weakref
 from collections.abc import AsyncGenerator
 
 import pytest
 
+from taskiq import Context, TaskiqDepends
 from taskiq.abc.broker import AckableMessage
 from taskiq.receiver import Receiver
 from tests.receiver.receiver_listener_support import (
@@ -16,6 +19,43 @@ from tests.receiver.receiver_listener_support import (
     contains_exception,
     encoded_message,
 )
+
+
+async def test_idle_receiver_releases_completed_delivery() -> None:
+    acknowledged = asyncio.Event()
+    next_read = asyncio.Event()
+    deliveries: list[weakref.ReferenceType[AckableMessage]] = []
+    contexts: list[weakref.ReferenceType[Context]] = []
+
+    async def listen() -> AsyncGenerator[AckableMessage, None]:
+        delivery = AckableMessage(
+            data=encoded_message(broker, task.task_name),
+            ack=acknowledged.set,
+        )
+        deliveries.append(weakref.ref(delivery))
+        yield delivery
+        del delivery
+        next_read.set()
+        await asyncio.Event().wait()
+
+    broker = ListenerBroker(listen)
+
+    @broker.task
+    async def task(context: Context = TaskiqDepends()) -> None:
+        contexts.append(weakref.ref(context))
+
+    receiver = Receiver(broker, max_async_tasks=1, run_startup=False)
+    finish = asyncio.Event()
+    listener = asyncio.create_task(receiver.listen(finish))
+    try:
+        await asyncio.wait_for(acknowledged.wait(), timeout=1)
+        await asyncio.wait_for(next_read.wait(), timeout=1)
+        gc.collect()
+        assert [ref() for ref in deliveries] == [None]
+        assert [ref() for ref in contexts] == [None]
+    finally:
+        finish.set()
+        await asyncio.wait_for(listener, timeout=1)
 
 
 @pytest.mark.parametrize("explicit_zero", [False, True])

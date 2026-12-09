@@ -374,6 +374,9 @@ By default taskiq has only two dependencies:
 - Context from `taskiq.context.Context`
 - TaskiqState from `taskiq.state.TaskiqState`
 
+To access the current message, inject `Context` into your task or dependency.
+Each delivery gets its own context. The broker's `custom_dependency_context`
+holds the first-level dependencies configured by the application.
 
 ### Adding first-level dependencies
 
