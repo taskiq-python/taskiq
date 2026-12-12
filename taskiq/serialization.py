@@ -20,7 +20,6 @@ DecodedType = TypeVar("DecodedType")
 EncodedType = TypeVar("EncodedType")
 
 UNWANTED_BASE_CLASSES = (Exception, BaseException, object)
-SEEN_EXCEPTIONS_CACHE: set[int] = set()
 
 
 @runtime_checkable
@@ -92,6 +91,14 @@ def create_exception_cls(
     return subclass_exception(name, parent, module)
 
 
+def _can_serialize(obj: Any, coder: Coder[Any, Any]) -> bool:
+    try:
+        coder.loads(coder.dumps(obj))
+    except Exception:
+        return False
+    return True
+
+
 def ensure_serializable(
     items: Iterable[DecodedType],
     coder: Coder[DecodedType, Any],
@@ -146,30 +153,43 @@ class _UnpickleableExceptionWrapper(Exception):  # noqa: N818
         exc: BaseException,
         coder: Coder[Any, Any],
     ) -> "_UnpickleableExceptionWrapper":
-        res = cls(
-            exc.__class__.__module__,
-            exc.__class__.__name__,
-            ensure_serializable(getattr(exc, "args", []), coder),
-            safe_repr(exc),
-        )
-        res = res.with_traceback(exc.__traceback__)
+        res = _build_unpickleable_wrapper(exc, coder, wrapper_cls=cls)
+        cause, context = _prepare_exc_links(exc, coder, set())
+        return _attach_wrapper_links(res, exc, cause, context)
 
-        cause = exc.__cause__ and _prepare_exception(exc.__cause__, coder)
-        if exc.__context__ and not exc.__suppress_context__:
-            context = _prepare_exception(exc.__context__, coder)
-        else:
-            context = None
 
-        if cause and not isinstance(cause, BaseException):
-            cause = exc.__cause__
-        if context and not isinstance(context, BaseException):
-            context = exc.__context__
+def _build_unpickleable_wrapper(
+    exc: BaseException,
+    coder: Coder[Any, Any],
+    wrapper_cls: type[_UnpickleableExceptionWrapper] = _UnpickleableExceptionWrapper,
+) -> _UnpickleableExceptionWrapper:
+    res = wrapper_cls(
+        exc.__class__.__module__,
+        exc.__class__.__name__,
+        ensure_serializable(getattr(exc, "args", []), coder),
+        safe_repr(exc),
+    )
+    res = res.with_traceback(exc.__traceback__)
+    res.__suppress_context__ = exc.__suppress_context__
+    return res
 
-        res.__cause__ = cause  # type: ignore
-        res.__context__ = context  # type: ignore
-        res.__suppress_context__ = exc.__suppress_context__
 
-        return res
+def _attach_wrapper_links(
+    res: _UnpickleableExceptionWrapper,
+    exc: BaseException,
+    cause: Union[BaseException, "ExceptionRepr"] | None,
+    context: Union[BaseException, "ExceptionRepr"] | None,
+) -> _UnpickleableExceptionWrapper:
+    if cause is not None and not isinstance(cause, BaseException):
+        cause = exc.__cause__
+    if context is not None and not isinstance(context, BaseException):
+        context = exc.__context__
+
+    res.__cause__ = cause  # type: ignore
+    res.__context__ = context  # type: ignore
+    res.__suppress_context__ = exc.__suppress_context__
+
+    return res
 
 
 def _itermro(
@@ -207,6 +227,45 @@ def find_pickleable_exception(
     return None
 
 
+def _try_get_pickleable_exception(
+    exc: BaseException,
+    coder: Coder[Any, Any],
+    seen: set[int],
+) -> tuple[
+    BaseException | None,
+    tuple[
+        Union[BaseException, "ExceptionRepr"] | None,
+        Union[BaseException, "ExceptionRepr"] | None,
+    ]
+    | None,
+]:
+    if _can_serialize(exc, coder):
+        return exc, None
+
+    nearest = find_pickleable_exception(exc, coder)
+    if nearest is not None:
+        return nearest, None
+
+    bare_wrapper = _build_unpickleable_wrapper(exc, coder)
+    if not _can_serialize(bare_wrapper, coder):
+        return None, None
+
+    has_links = exc.__cause__ is not None or (
+        exc.__context__ is not None and not exc.__suppress_context__
+    )
+    if not has_links:
+        return bare_wrapper, None
+
+    prepared_links = _prepare_exc_links(exc, coder, seen)
+    cause, context = prepared_links
+    if cause is None and context is None:
+        return bare_wrapper, prepared_links
+
+    linked_wrapper = _attach_wrapper_links(bare_wrapper, exc, cause, context)
+    result = linked_wrapper if _can_serialize(linked_wrapper, coder) else None
+    return result, prepared_links
+
+
 def get_pickleable_exception(
     exc: BaseException,
     coder: Coder[Any, Any],
@@ -217,17 +276,8 @@ def get_pickleable_exception(
     :param coder: serializer
     :return: serializable exception or None
     """
-    try:
-        coder.loads(coder.dumps(exc))
-        return exc
-    except Exception:  # noqa: S110
-        pass
-
-    nearest = find_pickleable_exception(exc, coder)
-    if nearest:
-        return nearest
-
-    return _UnpickleableExceptionWrapper.from_exception(exc, coder)
+    pickleable_exc, _ = _try_get_pickleable_exception(exc, coder, {id(exc)})
+    return pickleable_exc
 
 
 def get_pickled_exception(exc: BaseException) -> BaseException:
@@ -255,30 +305,51 @@ class ExceptionRepr(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
 
+def _prepare_exc_links(
+    exc: BaseException,
+    coder: Coder[Any, Any],
+    seen: set[int],
+) -> tuple[
+    BaseException | ExceptionRepr | None,
+    BaseException | ExceptionRepr | None,
+]:
+    cause = (
+        _prepare_exception(exc.__cause__, coder, seen)
+        if exc.__cause__ is not None
+        else None
+    )
+    if exc.__context__ is not None and not exc.__suppress_context__:
+        context = _prepare_exception(exc.__context__, coder, seen)
+    else:
+        context = None
+    return cause, context
+
+
 def _prepare_exception(
     exc: BaseException,
     coder: Coder[Any, Any],
+    seen: set[int],
 ) -> BaseException | ExceptionRepr | None:
     # Prevent infinite loop
-    if id(exc) in SEEN_EXCEPTIONS_CACHE:
+    if id(exc) in seen:
         return None
 
-    SEEN_EXCEPTIONS_CACHE.add(id(exc))
+    seen.add(id(exc))
     try:
-        pickleable_exc = get_pickleable_exception(exc, coder)
-        try:
-            coder.loads(coder.dumps(pickleable_exc))
+        pickleable_exc, prepared_links = _try_get_pickleable_exception(
+            exc,
+            coder,
+            seen,
+        )
+        if pickleable_exc is not None:
             return pickleable_exc
-        except Exception:  # noqa: S110
-            pass
 
         exctype = type(exc)
-
-        cause = exc.__cause__ and _prepare_exception(exc.__cause__, coder)
-        if exc.__context__ and not exc.__suppress_context__:
-            context = _prepare_exception(exc.__context__, coder)
-        else:
-            context = None
+        cause, context = (
+            _prepare_exc_links(exc, coder, seen)
+            if prepared_links is None
+            else prepared_links
+        )
 
         return ExceptionRepr(
             exc_type=getattr(exctype, "__qualname__", exctype.__name__),
@@ -290,7 +361,7 @@ def _prepare_exception(
         )
 
     finally:
-        SEEN_EXCEPTIONS_CACHE.discard(id(exc))
+        seen.discard(id(exc))
 
 
 @pydantic.validate_call(config=pydantic.ConfigDict(arbitrary_types_allowed=True))
@@ -304,8 +375,7 @@ def prepare_exception(
     :param coder: serializer with `loads` and `dumps`
     :return: serializable exception
     """
-    SEEN_EXCEPTIONS_CACHE.clear()
-    return _prepare_exception(exc, coder)  # type: ignore
+    return _prepare_exception(exc, coder, set())  # type: ignore
 
 
 @pydantic.validate_call(config=pydantic.ConfigDict(arbitrary_types_allowed=True))
@@ -318,7 +388,7 @@ def exception_to_python(
     :raises SecurityError: exception isn't indeed an exception
     :return: decoded exception or None
     """
-    if not exc:
+    if exc is None:
         return None
 
     if isinstance(exc, BaseException):
@@ -371,9 +441,9 @@ def exception_to_python(
     except Exception:
         exception = Exception(f"{cls}({exc_msg})")
 
-    if exc.exc_cause:
+    if exc.exc_cause is not None:
         exception.__cause__ = exception_to_python(exc.exc_cause)
-    if exc.exc_context:
+    if exc.exc_context is not None:
         exception.__context__ = exception_to_python(exc.exc_context)
 
     exception.__suppress_context__ = exc.exc_suppress_context
