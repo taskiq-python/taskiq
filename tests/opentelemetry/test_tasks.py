@@ -40,10 +40,6 @@ class TestTaskiqInstrumentation(TestBase):
         self.assertEqual(len(spans), 2)
 
         spans_by_kind = {span.kind: span for span in spans}
-        self.assertEqual(
-            set(spans_by_kind),
-            {SpanKind.CONSUMER, SpanKind.PRODUCER},
-        )
         consumer = spans_by_kind[SpanKind.CONSUMER]
         producer = spans_by_kind[SpanKind.PRODUCER]
 
@@ -95,10 +91,6 @@ class TestTaskiqInstrumentation(TestBase):
         self.assertEqual(len(spans), 2)
 
         spans_by_kind = {span.kind: span for span in spans}
-        self.assertEqual(
-            set(spans_by_kind),
-            {SpanKind.CONSUMER, SpanKind.PRODUCER},
-        )
         consumer = spans_by_kind[SpanKind.CONSUMER]
         producer = spans_by_kind[SpanKind.PRODUCER]
 

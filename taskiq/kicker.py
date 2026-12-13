@@ -52,6 +52,19 @@ class AsyncKicker(Generic[_FuncParams, _ReturnType]):
         self.custom_task_id: str | None = None
         self.custom_schedule_id: str | None = None
         self.return_type = return_type
+        self._retry_of: TaskiqMessage | None = None
+
+    @classmethod
+    def for_retry(
+        cls,
+        broker: "AsyncBroker",
+        message: TaskiqMessage,
+        retries: int,
+    ) -> "AsyncKicker[Any, Any]":
+        """Keep the original delivery distinct from a new send with a custom ID."""
+        kicker = cls(message.task_name, broker, message.labels)
+        kicker._retry_of = message
+        return kicker.with_task_id(message.task_id).with_labels(_retries=retries)
 
     def with_labels(
         self,
@@ -79,6 +92,8 @@ class AsyncKicker(Generic[_FuncParams, _ReturnType]):
         :param task_id: custom task id.
         :return: kicker with custom task id.
         """
+        if self._retry_of is not None and task_id != self._retry_of.task_id:
+            self._retry_of = None
         self.custom_task_id = task_id
         return self
 
@@ -159,7 +174,7 @@ class AsyncKicker(Generic[_FuncParams, _ReturnType]):
             args,
             kwargs,
         )
-        with self.broker._send_lifecycle():  # noqa: SLF001
+        with self.broker._send_lifecycle(self._retry_of):  # noqa: SLF001
             message = self._prepare_message(*args, **kwargs)
             for middleware in self.broker.middlewares:
                 if middleware.__class__.pre_send != TaskiqMiddleware.pre_send:
@@ -170,7 +185,6 @@ class AsyncKicker(Generic[_FuncParams, _ReturnType]):
             except Exception as exc:
                 raise SendTaskError from exc
 
-            # AsyncKicker and AsyncBroker share this package-internal send boundary.
             await self.broker._kick_with_post_send(  # noqa: SLF001
                 broker_message,
                 partial(self._run_post_send, message),

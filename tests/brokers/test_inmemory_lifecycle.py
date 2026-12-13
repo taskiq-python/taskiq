@@ -1,14 +1,15 @@
 import asyncio
 import logging
 import threading
-from typing import Any
 
 import anyio
 import pytest
 
 from taskiq import InMemoryBroker, TaskiqMessage
+from taskiq.abc.middleware import TaskiqMiddleware
 from taskiq.events import TaskiqEvents
 from taskiq.exceptions import SendTaskError
+from taskiq.kicker import AsyncKicker
 from taskiq.state import TaskiqState
 from tests.brokers.inmemory_contract_support import (
     BlockingPreSendMiddleware,
@@ -22,7 +23,7 @@ from tests.brokers.inmemory_contract_support import (
 )
 
 
-async def test_lifecycle_runs_events_and_resources_once_in_order() -> None:
+async def test_each_lifecycle_runs_sync_work_and_closes_resources_once() -> None:
     events: list[str] = []
     broker = InMemoryBroker()
     broker.with_middlewares(RecordingLifecycleMiddleware(events))
@@ -44,20 +45,129 @@ async def test_lifecycle_runs_events_and_resources_once_in_order() -> None:
     def record_worker_shutdown(state: TaskiqState) -> None:
         events.append("worker.shutdown")
 
-    await broker.startup()
-    await broker.shutdown()
-    await broker.shutdown()
+    @broker.task
+    def sync_task(value: int) -> int:
+        return value
 
-    assert events == [
-        "client.startup",
-        "worker.startup",
-        "middleware.startup",
-        "backend.startup",
-        "client.shutdown",
-        "worker.shutdown",
-        "middleware.shutdown",
-        "backend.shutdown",
-    ]
+    for value in (1, 2):
+        events.clear()
+        async with broker:
+            await broker.startup()
+            task = await sync_task.kiq(value)
+            await broker.wait_all()
+            assert (await task.get_result()).return_value == value
+        await broker.shutdown()
+
+        assert events == [
+            "client.startup",
+            "worker.startup",
+            "middleware.startup",
+            "backend.startup",
+            "client.shutdown",
+            "worker.shutdown",
+            "middleware.shutdown",
+            "backend.shutdown",
+        ]
+
+
+@pytest.mark.parametrize("cancel_shutdown", [False, True])
+async def test_shutdown_waits_for_startup_before_closing(cancel_shutdown: bool) -> None:
+    events: list[str] = []
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+    startup_started = asyncio.Event()
+    release_startup = asyncio.Event()
+    shutdown_requested = asyncio.Event()
+
+    @broker.on_event(TaskiqEvents.CLIENT_STARTUP)
+    async def block_startup(state: TaskiqState) -> None:
+        startup_started.set()
+        await release_startup.wait()
+
+    @broker.task
+    async def task() -> None:
+        events.append("task")
+
+    async def request_shutdown() -> None:
+        shutdown_requested.set()
+        await broker.shutdown()
+
+    startup = asyncio.create_task(broker.startup())
+    try:
+        await asyncio.wait_for(startup_started.wait(), timeout=1)
+        shutdown = asyncio.create_task(request_shutdown())
+        await asyncio.wait_for(shutdown_requested.wait(), timeout=1)
+        assert not shutdown.done()
+        assert not events
+        if cancel_shutdown:
+            shutdown.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(shutdown, timeout=1)
+    finally:
+        release_startup.set()
+        await asyncio.wait_for(startup, timeout=1)
+
+    if cancel_shutdown:
+        try:
+            await task.kiq()
+        finally:
+            await broker.shutdown()
+        assert events == ["middleware.startup", "task", "middleware.shutdown"]
+    else:
+        await asyncio.wait_for(shutdown, timeout=1)
+        assert events == ["middleware.startup", "middleware.shutdown"]
+
+
+async def test_startup_hook_can_wait_for_its_tasks() -> None:
+    broker = InMemoryBroker()
+
+    @broker.task
+    async def seed() -> int:
+        return 42
+
+    @broker.on_event(TaskiqEvents.CLIENT_STARTUP)
+    async def preload(state: TaskiqState) -> None:
+        task = await seed.kiq()
+        await broker.wait_all()
+        state.value = (await task.get_result()).return_value
+
+    async with broker:
+        assert broker.state.value == 42
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_middleware_can_exit_its_startup_cancel_scope(cancel: bool) -> None:
+    class ScopedMiddleware(TaskiqMiddleware):
+        closed = False
+
+        def startup(self) -> None:
+            self.scope = anyio.CancelScope()
+            self.scope.__enter__()
+
+        def shutdown(self) -> None:
+            self.scope.__exit__(None, None, None)
+            self.closed = True
+
+    middleware = ScopedMiddleware()
+    broker = InMemoryBroker().with_middlewares(middleware)
+
+    @broker.task
+    async def task() -> None:
+        await asyncio.sleep(0)
+
+    async def run() -> None:
+        async with broker:
+            if cancel:
+                await task.kiq()
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(run())
+    else:
+        await run()
+    assert middleware.closed
 
 
 async def test_shutdown_cleans_resources_after_startup_failure() -> None:
@@ -79,6 +189,39 @@ async def test_shutdown_cleans_resources_after_startup_failure() -> None:
         "middleware.shutdown",
         "backend.shutdown",
     ]
+
+
+async def test_failed_context_entry_closes_resources_and_allows_restart() -> None:
+    events: list[str] = []
+    startup_error = LifecycleError("startup failed")
+    backend = RecordingResultBackend(events, startup_error, LifecycleError("cleanup"))
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+    broker.with_result_backend(backend)
+
+    @broker.task
+    async def task() -> int:
+        return 42
+
+    with pytest.raises(LifecycleError) as error:
+        async with broker:
+            pytest.fail("Failed startup entered the broker context")
+
+    assert error.value is startup_error
+    assert events == [
+        "middleware.startup",
+        "backend.startup",
+        "middleware.shutdown",
+        "backend.shutdown",
+    ]
+    with pytest.raises(SendTaskError):
+        await task.kiq()
+    with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+        broker.executor.submit(int)
+
+    backend.startup_error = backend.shutdown_error = None
+    async with broker:
+        handle = await task.kiq()
+    assert (await handle.get_result()).return_value == 42
 
 
 async def test_shutdown_keeps_first_failure_and_closes_every_resource(
@@ -124,15 +267,83 @@ async def test_shutdown_keeps_first_failure_and_closes_every_resource(
     with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         broker.executor.submit(int)
 
+    events.clear()
     await broker.shutdown()
-    assert events == [
-        "middleware.startup",
-        "backend.startup",
-        "client.shutdown",
-        "worker.shutdown",
-        "middleware.shutdown",
-        "backend.shutdown",
-    ]
+    assert not events
+
+
+@pytest.mark.parametrize("fail_before_close", [False, True])
+async def test_executor_failure_does_not_skip_shutdown_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_before_close: bool,
+) -> None:
+    events: list[str] = []
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+    error = LifecycleError("executor failed")
+    close = broker.executor.shutdown
+
+    def fail_close() -> None:
+        if not fail_before_close:
+            close()
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(broker.executor, "shutdown", fail_close)
+        with pytest.raises(LifecycleError) as exc_info:
+            await broker.shutdown()
+
+    assert exc_info.value is error
+    assert events == ["middleware.shutdown"]
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await broker.startup()
+    await broker.shutdown()
+    assert events == ["middleware.shutdown"]
+    with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+        broker.executor.submit(int)
+
+
+@pytest.mark.parametrize("shared_pool", [False, True], ids=["closed", "shared"])
+def test_shutdown_is_independent_of_loop_executor(shared_pool: bool) -> None:
+    async def run() -> None:
+        events: list[str] = []
+        broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+        loop = asyncio.get_running_loop()
+        if shared_pool:
+            loop.set_default_executor(broker.executor)
+        else:
+            await loop.shutdown_default_executor()
+
+        await broker.shutdown()
+
+        assert events == ["middleware.shutdown"]
+        with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+            broker.executor.submit(int)
+
+    asyncio.run(run())
+
+
+async def test_failed_pool_close_submission_blocks_restart_until_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+    pool = broker.executor
+
+    def reject(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("cannot start thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "run_in_executor", reject)
+        with pytest.raises(RuntimeError, match="cannot start thread"):
+            await broker.shutdown()
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await broker.startup()
+    assert not events
+    await broker.shutdown()
+    assert events == ["middleware.shutdown"]
+    with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+        pool.submit(int)
 
 
 async def test_shutdown_cancellation_during_event_is_retryable() -> None:
@@ -164,6 +375,9 @@ async def test_shutdown_cancellation_during_event_is_retryable() -> None:
     ]
     with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         broker.executor.submit(int)
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await broker.startup()
 
     keep_shutdown_blocked.set()
     await broker.shutdown()
@@ -273,6 +487,23 @@ async def test_shutdown_preserves_failure_that_precedes_cancellation(
         broker.executor.submit(int)
 
 
+@pytest.mark.parametrize("via_child", [False, True])
+async def test_shutdown_hook_cannot_reenter_shutdown(via_child: bool) -> None:
+    events: list[str] = []
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+
+    @broker.on_event(TaskiqEvents.CLIENT_SHUTDOWN)
+    async def reenter_shutdown(state: TaskiqState) -> None:
+        if via_child:
+            await asyncio.create_task(broker.shutdown())
+        else:
+            await broker.shutdown()
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await asyncio.wait_for(broker.shutdown(), timeout=1)
+    assert events == ["middleware.shutdown"]
+
+
 async def test_concurrent_shutdown_closes_resources_once() -> None:
     shutdown_started = asyncio.Event()
     release_shutdown = asyncio.Event()
@@ -336,12 +567,14 @@ async def test_shutdown_retry_skips_completed_resources() -> None:
     assert shutdown_finished.is_set()
 
 
-async def test_task_failure_does_not_shield_resource_cancellation() -> None:
+@pytest.mark.parametrize("error_type", [LifecycleError, asyncio.CancelledError])
+async def test_task_failure_does_not_shield_resource_cancellation(
+    error_type: type[BaseException],
+) -> None:
     shutdown_started = asyncio.Event()
     release_shutdown = asyncio.Event()
     shutdown_finished = asyncio.Event()
-    shutdown_exited = asyncio.Event()
-    task_error = LifecycleError("in-memory task failed")
+    task_error = error_type("in-memory task failed")
     broker = InMemoryBroker()
     broker.with_middlewares(FailingExecutionMiddleware(task_error))
     broker.with_middlewares(
@@ -357,8 +590,7 @@ async def test_task_failure_does_not_shield_resource_cancellation() -> None:
         return None
 
     await failing_task.kiq()
-    running_task = next(iter(broker._running_tasks))
-    await asyncio.wait((running_task,))
+    await asyncio.wait(broker._running_tasks, timeout=1)
     assert not broker._running_tasks
 
     cancel_scope = anyio.CancelScope()
@@ -366,26 +598,29 @@ async def test_task_failure_does_not_shield_resource_cancellation() -> None:
     async def run_shutdown() -> None:
         with cancel_scope:
             await broker.shutdown()
-        shutdown_exited.set()
 
     shutdown_task = asyncio.create_task(run_shutdown())
-    await asyncio.wait_for(shutdown_started.wait(), timeout=1)
-    cancel_scope.cancel()
-
     try:
-        await asyncio.wait_for(shutdown_exited.wait(), timeout=1)
+        await asyncio.wait_for(shutdown_started.wait(), timeout=1)
+        cancel_scope.cancel()
+        done, _ = await asyncio.wait({shutdown_task}, timeout=1)
+        assert done, "A background failure shielded the shutdown hook"
+        await shutdown_task
+        assert not shutdown_finished.is_set()
     finally:
         release_shutdown.set()
-        await asyncio.wait_for(shutdown_task, timeout=1)
+        if not shutdown_task.done():
+            await asyncio.gather(shutdown_task, return_exceptions=True)
 
-    assert not shutdown_finished.is_set()
     with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         broker.executor.submit(int)
 
-    with pytest.raises(LifecycleError) as exc_info:
+    with pytest.raises(error_type) as exc_info:
         await broker.shutdown()
 
-    assert exc_info.value is task_error
+    # Python 3.10 can replace CancelledError when retrieving a task result.
+    if error_type is LifecycleError:
+        assert exc_info.value is task_error
     assert shutdown_finished.is_set()
     with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         broker.executor.submit(int)
@@ -468,6 +703,25 @@ async def test_anyio_cancellation_does_not_spin_while_draining() -> None:
         broker.executor.submit(int)
 
 
+async def test_resumed_shutdown_does_not_replay_caller_cancellation() -> None:
+    events: list[str] = []
+    broker = InMemoryBroker().with_middlewares(RecordingLifecycleMiddleware(events))
+
+    @broker.on_event(TaskiqEvents.CLIENT_SHUTDOWN)
+    async def close(state: TaskiqState) -> None:
+        events.append("closing")
+        await asyncio.sleep(0)
+        events.append("closed")
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await broker.shutdown()
+
+    assert events == ["closing"]
+    await broker.shutdown()
+    assert events == ["closing", "closing", "closed", "middleware.shutdown"]
+
+
 async def test_shutdown_waits_for_running_tasks_before_resource_cleanup() -> None:
     task_started = asyncio.Event()
     finish_task = asyncio.Event()
@@ -511,72 +765,15 @@ async def test_shutdown_waits_for_running_tasks_before_resource_cleanup() -> Non
     assert not broker._running_tasks
 
 
-async def test_shutdown_waits_for_cancelled_inline_sync_execution() -> None:
-    events: list[str] = []
-    task_started = threading.Event()
-    finish_task = threading.Event()
-    broker = InMemoryBroker(await_inplace=True)
-    broker.with_middlewares(RecordingLifecycleMiddleware(events))
-
-    @broker.task
-    def sync_task() -> None:
-        events.append("task.started")
-        task_started.set()
-        finish_task.wait()
-        events.append("task.finished")
-
-    await broker.startup()
-    sender = asyncio.create_task(sync_task.kiq())
-    assert await asyncio.to_thread(task_started.wait, 1)
-    sender.cancel()
-    await sender
-
-    release_timer = threading.Timer(0.05, finish_task.set)
-    release_timer.start()
-    try:
-        await broker.shutdown()
-    finally:
-        release_timer.cancel()
-
-    assert events == [
-        "middleware.startup",
-        "task.started",
-        "task.finished",
-        "middleware.shutdown",
-    ]
-
-
-async def test_shutdown_keeps_loop_responsive_for_cancelled_sync_execution() -> None:
+@pytest.mark.parametrize("cancel_shutdown", [False, True])
+async def test_shutdown_joins_cancelled_sync_execution_once(
+    cancel_shutdown: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     loop = asyncio.get_running_loop()
-    task_started = threading.Event()
-    finish_task = threading.Event()
-    loop_callback_finished = asyncio.Event()
-    broker = InMemoryBroker(await_inplace=True)
-
-    async def finish_on_loop() -> None:
-        loop_callback_finished.set()
-
-    @broker.task
-    def sync_task() -> None:
-        task_started.set()
-        finish_task.wait()
-        callback = asyncio.run_coroutine_threadsafe(finish_on_loop(), loop)
-        callback.result(timeout=1)
-
-    sender = asyncio.create_task(sync_task.kiq())
-    assert await asyncio.to_thread(task_started.wait, 1)
-    sender.cancel()
-    await sender
-
-    finish_task.set()
-    await asyncio.wait_for(broker.shutdown(), timeout=1)
-
-    assert loop_callback_finished.is_set()
-
-
-async def test_shutdown_defers_cancellation_while_closing_sync_executor() -> None:
     events: list[str] = []
-    task_started = threading.Event()
+    task_started = asyncio.Event()
+    executor_closing = asyncio.Event()
     finish_task = threading.Event()
     broker = InMemoryBroker(await_inplace=True)
     broker.with_middlewares(RecordingLifecycleMiddleware(events))
@@ -584,31 +781,45 @@ async def test_shutdown_defers_cancellation_while_closing_sync_executor() -> Non
     @broker.task
     def sync_task() -> None:
         events.append("task.started")
-        task_started.set()
-        finish_task.wait()
+        loop.call_soon_threadsafe(task_started.set)
+        assert finish_task.wait(timeout=5)
         events.append("task.finished")
 
     await broker.startup()
-    sender = asyncio.create_task(sync_task.kiq())
-    assert await asyncio.to_thread(task_started.wait, 1)
-    sender.cancel()
-    await sender
+    close_executor = broker.executor.shutdown
 
-    shutdown_task = asyncio.create_task(broker.shutdown())
-    await asyncio.sleep(0)
-    assert not shutdown_task.done()
-    shutdown_task.cancel()
-    release_timer = threading.Timer(0.05, finish_task.set)
-    release_timer.start()
+    def observe_shutdown() -> None:
+        events.append("executor.closing")
+        loop.call_soon_threadsafe(executor_closing.set)
+        close_executor()
+
+    monkeypatch.setattr(broker.executor, "shutdown", observe_shutdown)
+    sender = asyncio.create_task(sync_task.kiq())
     try:
-        with pytest.raises(asyncio.CancelledError):
-            await shutdown_task
+        await asyncio.wait_for(task_started.wait(), timeout=1)
+        sender.cancel()
+        await asyncio.wait_for(asyncio.shield(sender), timeout=1)
+
+        shutdown_task = asyncio.create_task(broker.shutdown())
+        await asyncio.wait_for(executor_closing.wait(), timeout=1)
+        if cancel_shutdown:
+            shutdown_task.cancel()
+            await asyncio.sleep(0)
+        assert not shutdown_task.done()
     finally:
-        release_timer.cancel()
+        # Only the event loop can release the thread that shutdown must join.
+        finish_task.set()
+
+    if cancel_shutdown:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(shutdown_task), timeout=1)
+    else:
+        await asyncio.wait_for(shutdown_task, timeout=1)
 
     assert events == [
         "middleware.startup",
         "task.started",
+        "executor.closing",
         "task.finished",
         "middleware.shutdown",
     ]
@@ -652,8 +863,51 @@ async def test_shutdown_waits_for_send_blocked_in_pre_send(
     assert task_executed.is_set()
     assert resource_shutdown_started.is_set()
     assert middleware.pre_send_calls == 1
-    assert not broker._inflight_tasks
+    assert not broker._inflight_sends
     assert not broker._running_tasks
+
+
+async def test_shutdown_rejects_new_sends_from_running_callback() -> None:
+    draining = asyncio.Event()
+    broker = DrainSignallingInMemoryBroker(draining)
+
+    class AttemptDuplicate(TaskiqMiddleware):
+        def pre_send(self, message: TaskiqMessage) -> TaskiqMessage:
+            if "_retries" in message.labels:
+                message.task_id = "changed-by-middleware"
+            return message
+
+        async def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
+            await draining.wait()
+            assert "_retries" not in message.labels
+            # A matching ID and labels alone do not make a new send a retry.
+            duplicate = task.kicker().with_task_id(message.task_id)
+            with pytest.raises(SendTaskError):
+                await duplicate.with_labels(_retries=1).kiq()
+
+            retargeted = AsyncKicker.for_retry(broker, message, retries=1)
+            with pytest.raises(SendTaskError):
+                await retargeted.with_task_id("different").kiq()
+
+            # An inherited context does not let a child act for its parent.
+            retry = AsyncKicker.for_retry(broker, message, retries=1)
+            with pytest.raises(SendTaskError):
+                await asyncio.create_task(retry.kiq())
+
+            # A pre_send hook cannot redirect a valid retry to a new ID.
+            with pytest.raises(SendTaskError):
+                await retry.kiq()
+            return message
+
+    broker.with_middlewares(AttemptDuplicate())
+
+    @broker.task
+    async def task() -> str:
+        return "ok"
+
+    handle = await task.kiq()
+    await asyncio.wait_for(broker.shutdown(), timeout=1)
+    assert (await handle.get_result()).return_value == "ok"
 
 
 async def test_shutdown_rejects_send_before_pre_send_side_effects() -> None:
@@ -722,7 +976,7 @@ async def test_shutdown_rejects_work_after_drain_starts(
     assert not task_executed
     finish_shutdown.set()
     await asyncio.wait_for(shutdown_task, timeout=1)
-    assert not broker._inflight_tasks
+    assert not broker._inflight_sends
     assert not broker._running_tasks
 
 
@@ -736,15 +990,7 @@ async def test_wait_all_retains_failure_from_already_completed_task() -> None:
         return None
 
     await failing_task.kiq()
-    running_task = next(iter(broker._running_tasks))
-    task_completed = asyncio.Event()
-
-    def mark_completed(completed_task: asyncio.Task[Any]) -> None:
-        assert completed_task.done()
-        task_completed.set()
-
-    running_task.add_done_callback(mark_completed)
-    await asyncio.wait_for(task_completed.wait(), timeout=1)
+    await asyncio.wait(broker._running_tasks, timeout=1)
     assert not broker._running_tasks
 
     with pytest.raises(LifecycleError) as exc_info:

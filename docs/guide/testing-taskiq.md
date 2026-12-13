@@ -151,62 +151,49 @@ async def parse_int_later(val: str) -> int:
     return 1
 ```
 
-To test this function, we can do two things:
+When you send a task through `InMemoryBroker` with `.kiq()`, the broker
+finishes `post_send` before it starts `pre_execute` in both modes.
+If a custom `kick()` fails after accepting a message, `post_send` still runs
+in the sender's context before the error reaches the caller. The broker
+finishes the accepted work in the background.
 
-1. By setting the `await_inplace=True` parameter when creating the broker.
-   In that case all tasks will be automatically awaited as soon as they are called.
-   In such a way you don't need to manually call the `wait_result` in your code.
-
-To set it up, define the broker as the following:
+### Run tasks inline
 
 ```python
 broker = InMemoryBroker(await_inplace=True)
 ```
 
-With this setup all `await function.kiq()` calls will behave similarly to `await function()`, but
-with dependency injection and all taskiq-related functionality.
-For async task functions, successful inline execution remains in the caller's
-asyncio task and context. Sync task functions still run in the broker's thread
-pool with a copy of the current `ContextVars`.
-The normal middleware boundary is preserved in both execution modes: all
-`post_send` hooks finish before `pre_execute` and the task body begin.
-With `await_inplace=True`, the `kiq()` call also returns only after inline
-execution completes.
+With this setting, `await parse_int.kiq("11")` waits for execution to finish.
+Async tasks run in the caller's asyncio task and context. Sync tasks run in
+the thread pool with a copy of the current context.
 
-2. Alternatively, you can manually await all tasks after invoking the
-   target function by using the `wait_all` method.
-   This gives you more control over when to wait for tasks to complete.
+### Wait for background tasks
+
+With the default settings, call `wait_all()` before checking side effects.
 
 ```python
+import pytest
+
 from your_project.tkq import broker
 
+
 @pytest.mark.anyio
-async def test_add_one():
-    # Call the function that triggers the async task
+async def test_parse_int_later():
     assert await parse_int_later("11") == 1
-    await broker.wait_all()  # Waits for all tasks to complete
-    # At that time we can guarantee that all sent tasks
-    # have been completed and do all the assertions.
+    await broker.wait_all()
 ```
 
-`wait_all()` also surfaces the first pending background callback failure even
-if that callback completed before `wait_all()` was called. The failure is
-consumed after it is raised, so a later `wait_all()` only observes newer work.
-Cancelling a `wait_all()` call cancels only that waiter; accepted executions
-remain tracked and can be drained by a later call.
-Calling `shutdown()` rejects new sends, performs the same drain, then closes
-middleware, result backend, and executor resources. If shutdown is cancelled
-while draining accepted work, it finishes that drain and cleanup before
-propagating the cancellation.
-Cancellation from a shutdown event, middleware, or result backend hook instead
-propagates immediately. A later `shutdown()` resumes at the interrupted hook
-without repeating completed cleanup, while calls after completed cleanup are
-no-ops.
-An invocation already running `pre_send` is part of that drain; a later
-invocation is rejected before `pre_send` can produce side effects.
-Both drain methods must be called by the external test or application lifecycle
-owner. Calling `wait_all()` or `shutdown()` from a task or `post_send` hook
-managed by the same broker raises `RuntimeError` instead of waiting on itself.
+`wait_all()` includes sends already in progress and retries enqueued by running
+tasks. It raises the first unreported background callback error once, even
+if the callback finished before the call. Cancelling the wait leaves accepted
+tasks running. You can call `wait_all()` again.
+
+Call `wait_all()` and `shutdown()` from outside the broker's sends and tasks.
+Calling either from a task or send hook on the same broker raises `RuntimeError`.
+You can exit `async with broker` without calling `wait_all()` first.
+Shutdown waits for local retries by `SimpleRetryMiddleware` and
+`SmartRetryMiddleware`. Retries scheduled through a separate schedule source
+are outside the broker's control.
 
 ## Dependency injection
 

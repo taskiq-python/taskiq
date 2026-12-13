@@ -1,22 +1,26 @@
 import asyncio
-from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from typing import Any, NoReturn, TypeVar
+from dataclasses import dataclass
+from logging import getLogger
+from typing import Any, Literal, TypeVar
 
 import anyio
 
-from taskiq.abc.broker import AsyncBroker
+from taskiq.abc.broker import AsyncBroker, PostSend, ShutdownHook
 from taskiq.abc.result_backend import AsyncResultBackend, TaskiqResult
 from taskiq.depends.progress_tracker import TaskProgress
 from taskiq.events import TaskiqEvents
 from taskiq.exceptions import SendTaskError, UnknownTaskError
-from taskiq.message import BrokerMessage
+from taskiq.message import BrokerMessage, TaskiqMessage
 from taskiq.receiver import Receiver
+from taskiq.utils import maybe_awaitable
 
 _ReturnType = TypeVar("_ReturnType")
+logger = getLogger("taskiq")
 
 
 class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
@@ -117,12 +121,41 @@ class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
         return self.progress.get(task_id)
 
 
-class InMemoryBroker(AsyncBroker):
-    """
-    This broker is used to execute tasks without sending them elsewhere.
+@dataclass(slots=True)
+class _BrokerOperation:
+    """Track a send, callback or lifecycle hook across child tasks."""
 
-    It's useful for local development, if you don't want to setup real broker.
-    """
+    completion: asyncio.Future[None]
+    lifecycle: bool = False
+    accepted: list[BrokerMessage] | None = None
+    owner: asyncio.Task[Any] | None = None
+    message: BrokerMessage | None = None
+    retry_identity: tuple[str, str] | None = None
+
+    def matches(self, message: TaskiqMessage) -> bool:
+        """A child task can inherit this context but cannot act for its parent."""
+        return (
+            self.message is not None
+            and self.owner is asyncio.current_task()
+            and self.message.task_name == message.task_name
+            and self.message.task_id == message.task_id
+        )
+
+    def accepts_during_shutdown(self, message: BrokerMessage) -> bool:
+        """Allow the original send to delegate or transform its delivery."""
+        if self.accepted is None:
+            return False
+        if self.owner is not asyncio.current_task() and self.message is not message:
+            return False
+        # A retry must keep its identity through pre_send and kick overrides.
+        return self.retry_identity is None or self.retry_identity == (
+            message.task_name,
+            message.task_id,
+        )
+
+
+class InMemoryBroker(AsyncBroker):
+    """Run tasks locally, inline or in the background, for development and tests."""
 
     def __init__(
         self,
@@ -138,6 +171,7 @@ class InMemoryBroker(AsyncBroker):
         self.result_backend: InmemoryResultBackend[Any] = InmemoryResultBackend(
             max_stored_results=max_stored_results,
         )
+        self._sync_tasks_pool_size = sync_tasks_pool_size
         self.executor = ThreadPoolExecutor(sync_tasks_pool_size)
         self.receiver = Receiver(
             broker=self,
@@ -148,128 +182,171 @@ class InMemoryBroker(AsyncBroker):
             propagate_exceptions=propagate_exceptions,
         )
         self.await_inplace = await_inplace
-        self._inflight_tasks: dict[
-            asyncio.Future[None],
-            asyncio.Task[Any] | None,
-        ] = {}
-        self._running_tasks: set[asyncio.Task[Any]] = set()
-        self._running_task_error: BaseException | None = None
-        self._accepting_tasks = True
-        self._shutdown_lock = asyncio.Lock()
-        self._shutdown_complete = False
-        self._executor_shutdown_complete = False
-        self._pending_shutdown_error: BaseException | None = None
-        self._managed_context: ContextVar[asyncio.Future[None] | None] = ContextVar(
-            "taskiq_inmemory_managed_context",
-            default=None,
+        self._inflight_sends: set[asyncio.Future[None]] = set()
+        self._running_tasks: set[asyncio.Task[None]] = set()
+        self._background_error: BaseException | None = None
+        self._operations: ContextVar[tuple[_BrokerOperation, ...]] = ContextVar(
+            "taskiq_inmemory_operations",
+            default=(),
         )
-        self._deferred_execution: ContextVar[
-            asyncio.Future[BrokerMessage | None] | None
-        ] = ContextVar("taskiq_inmemory_deferred_execution", default=None)
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle: Literal["new", "started", "closing", "closed"] = "new"
+        self._shutdown_hooks: deque[ShutdownHook] | None = None
+        self._pending_shutdown_error: BaseException | None = None
+
+    @property
+    def _accepting_tasks(self) -> bool:
+        """Local tasks can run before the first explicit startup."""
+        return self._lifecycle in {"new", "started"}
 
     @contextmanager
-    def _send_lifecycle(self) -> Iterator[None]:
-        """Register a client send before it starts using broker resources."""
+    def _managed_work(
+        self,
+        *,
+        lifecycle: bool = False,
+    ) -> Iterator[_BrokerOperation]:
+        """Keep active ancestors visible to child tasks across nested sends."""
+        parents = tuple(op for op in self._operations.get() if not op.completion.done())
+        done = asyncio.get_running_loop().create_future()
+        operation = _BrokerOperation(done, lifecycle=lifecycle)
+        token = self._operations.set((*parents, operation))
         try:
-            self._ensure_accepting_tasks()
-        except Exception as exc:
-            raise SendTaskError from exc
+            yield operation
+        finally:
+            self._operations.reset(token)
+            done.set_result(None)
 
-        send_done = self._track_inflight_send()
-        context_token = self._managed_context.set(send_done)
+    @contextmanager
+    def _track_send(self, retry_of: TaskiqMessage | None = None) -> Iterator[None]:
+        """Include send middleware and inline execution in wait_all()."""
+        with self._managed_work() as operation:
+            if retry_of is not None:
+                operation.retry_identity = (retry_of.task_name, retry_of.task_id)
+            self._inflight_sends.add(operation.completion)
+            try:
+                yield
+            finally:
+                self._inflight_sends.remove(operation.completion)
+
+    def _send_lifecycle(
+        self,
+        retry_of: TaskiqMessage | None,
+    ) -> AbstractContextManager[None]:
+        """During shutdown only the executing callback can retry its own task."""
+        if self._accepting_tasks:
+            return self._track_send()
+
+        active = self._current_operation()
+        if (
+            retry_of is not None
+            and active is not None
+            and active.accepted is None
+            and active.matches(retry_of)
+        ):
+            return self._track_send(retry_of)
+        raise SendTaskError from RuntimeError("InMemoryBroker is shutting down.")
+
+    def _current_operation(self) -> _BrokerOperation | None:
+        operations = self._operations.get()
+        return operations[-1] if operations else None
+
+    async def kick(self, message: BrokerMessage) -> None:
+        """Defer messages from .kiq() until post_send. Dispatch direct calls now."""
+        active = self._current_operation()
+        if not self._accepting_tasks and (
+            active is None or not active.accepts_during_shutdown(message)
+        ):
+            raise RuntimeError("InMemoryBroker is shutting down.")
+        if self.find_task(message.task_name) is None:
+            raise UnknownTaskError(task_name=message.task_name)
+        # A kick override can reuse the same envelope for another delivery.
+        delivery = message.model_copy()
+        if active is not None and active.accepted is not None:
+            active.accepted.append(delivery)
+            return
+        with self._track_send():
+            await self._dispatch_messages([delivery])
+
+    @contextmanager
+    def _delivery(
+        self,
+        message: BrokerMessage,
+        accepted: list[BrokerMessage] | None = None,
+    ) -> Iterator[None]:
+        """Limit acceptance and retries to the active delivery."""
+        operation = self._operations.get()[-1]
+        operation.owner = asyncio.current_task()
+        operation.message = message
+        operation.accepted = accepted
         try:
             yield
         finally:
-            self._managed_context.reset(context_token)
-            self._finish_inflight_send(send_done)
-
-    async def kick(self, message: BrokerMessage) -> None:
-        """
-        Kicking task.
-
-        This method just executes given task.
-
-        :param message: incoming message.
-
-        :raises TaskiqError: if someone wants to kick unknown task.
-        """
-        deferred_execution = self._deferred_execution.get()
-        if deferred_execution is not None and not deferred_execution.done():
-            self._ensure_known_task(message)
-            deferred_execution.set_result(message)
-            return
-
-        self._ensure_accepting_tasks()
-        self._ensure_known_task(message)
-        send_done = self._track_inflight_send()
-        context_token = self._managed_context.set(send_done)
-        try:
-            await self._dispatch_message(message)
-        finally:
-            self._managed_context.reset(context_token)
-            self._finish_inflight_send(send_done)
+            operation.accepted = None
+            operation.message = None
+            operation.owner = None
 
     async def _kick_with_post_send(
         self,
         message: BrokerMessage,
-        post_send: Callable[[], Awaitable[None]],
+        post_send: PostSend,
     ) -> None:
-        """Run client post-send hooks before local task execution starts."""
-        accepted_message, kick_error = await self._accept_message(message)
+        """Let kick choose the local messages, then finish the send before execution."""
+        accepted: list[BrokerMessage] = []
+        try:
+            with self._delivery(message, accepted):
+                await self.kick(message)
+        except BaseException as exc:
+            if accepted:
+                await self._finish_interrupted_send(accepted, post_send)
+            if isinstance(exc, Exception):
+                raise SendTaskError from exc
+            raise
 
-        if kick_error is not None:
-            self._raise_kick_error(accepted_message, kick_error, post_send)
-
-        if accepted_message is None:
+        if not accepted:
             await post_send()
             return
 
-        message = accepted_message
-
         try:
             await post_send()
-        except asyncio.CancelledError:
-            self._start_background_task(message)
+        except BaseException as exc:
+            await self._finish_after_send_error(accepted, exc)
             raise
-        except Exception as post_send_error:
-            if not self.await_inplace:
-                self._start_background_task(message)
-                raise
-            await self._finish_after_post_send_error(
-                message,
-                post_send_error,
-            )
-        except BaseException:
-            self._start_background_task(message)
-            raise
-        else:
+
+        try:
+            await self._dispatch_messages(accepted)
+        except Exception as exc:
+            raise SendTaskError from exc
+
+    async def _finish_interrupted_send(
+        self,
+        messages: list[BrokerMessage],
+        post_send: PostSend,
+    ) -> None:
+        """Pair post_send with pre_send in the sender even if kick failed."""
+        try:
+            await post_send()
+        except Exception as exc:
+            self._record_background_error(exc)
+        finally:
+            await self._finish_after_send_error(messages)
+
+    async def _finish_after_send_error(
+        self,
+        messages: list[BrokerMessage],
+        post_send_error: BaseException | None = None,
+    ) -> None:
+        """Preserve the send error even if starting accepted work fails."""
+        if not self.await_inplace or not isinstance(post_send_error, Exception):
             try:
-                await self._dispatch_message(message)
+                self._start_background_tasks(messages)
             except Exception as exc:
-                raise SendTaskError from exc
+                self._record_background_error(exc)
+            return
 
-    def _raise_kick_error(
-        self,
-        accepted_message: BrokerMessage | None,
-        kick_error: BaseException,
-        post_send: Callable[[], Awaitable[None]],
-    ) -> NoReturn:
-        """Preserve accepted work and expose the public kick failure."""
-        if accepted_message is not None:
-            self._start_accepted_send(accepted_message, post_send)
-        if isinstance(kick_error, Exception):
-            raise SendTaskError from kick_error
-        raise kick_error
-
-    async def _finish_after_post_send_error(
-        self,
-        message: BrokerMessage,
-        post_send_error: Exception,
-    ) -> NoReturn:
-        """Finish accepted inline work without replacing its post-send error."""
-        task = self._create_managed_task(
-            self.receiver.callback(message=message.message),
-        )
+        try:
+            task = self._create_managed_task(messages)
+        except Exception as exc:
+            raise post_send_error from exc
         try:
             await asyncio.wait((task,))
         except asyncio.CancelledError:
@@ -279,185 +356,94 @@ class InMemoryBroker(AsyncBroker):
             task.result()
         except BaseException as execution_error:
             raise post_send_error from execution_error
-        raise post_send_error
 
-    def _ensure_known_task(self, message: BrokerMessage) -> None:
-        """Reject direct sends for tasks that are not registered locally."""
-        if self.find_task(message.task_name) is None:
-            raise UnknownTaskError(task_name=message.task_name)
-
-    def _ensure_accepting_tasks(self) -> None:
-        """Reject work once broker shutdown has started."""
-        if not self._accepting_tasks:
-            raise RuntimeError("InMemoryBroker is shutting down.")
-
-    async def _dispatch_message(self, message: BrokerMessage) -> None:
-        """Execute a validated message inline or track it in the background."""
+    async def _dispatch_messages(self, messages: list[BrokerMessage]) -> None:
+        """Keep inline tasks in the caller's asyncio task and context."""
         if self.await_inplace:
-            await self.receiver.callback(message=message.message)
-            return
+            await self._execute_messages(messages)
+        else:
+            self._start_background_tasks(messages)
 
-        self._start_background_task(message)
-
-    async def _accept_message(
-        self,
-        message: BrokerMessage,
-    ) -> tuple[BrokerMessage | None, BaseException | None]:
-        """Run the public send extension point while deferring local execution."""
-        deferred_execution = asyncio.get_running_loop().create_future()
-        dispatch_token = self._deferred_execution.set(deferred_execution)
-        kick_error: BaseException | None = None
-        try:
-            await self.kick(message)
-        except BaseException as exc:
-            kick_error = exc
-        finally:
-            self._deferred_execution.reset(dispatch_token)
-            if not deferred_execution.done():
-                deferred_execution.set_result(None)
-        return deferred_execution.result(), kick_error
-
-    def _start_background_task(self, message: BrokerMessage) -> None:
-        """Start and track one local receiver callback."""
-        task = self._create_managed_task(
-            self.receiver.callback(message=message.message),
-        )
-        self._track_running_task(task)
-
-    def _start_accepted_send(
-        self,
-        message: BrokerMessage,
-        post_send: Callable[[], Awaitable[None]],
-    ) -> None:
-        """Finish an accepted send in order after its public override fails."""
-        task = self._create_managed_task(
-            self._run_accepted_send(message, post_send),
-        )
-        self._track_running_task(task)
-
-    async def _run_accepted_send(
-        self,
-        message: BrokerMessage,
-        post_send: Callable[[], Awaitable[None]],
-    ) -> None:
-        """Run post-send and accepted execution while preserving first failure."""
-        try:
-            await post_send()
-        except BaseException as post_send_error:
+    def _start_background_tasks(self, messages: list[BrokerMessage]) -> None:
+        """Give each delivery its own task, even after a send error."""
+        first_error = None
+        for message in messages:
             try:
-                await self.receiver.callback(message=message.message)
-            except BaseException as execution_error:
-                raise post_send_error from execution_error
-            raise
-        await self.receiver.callback(message=message.message)
+                self._track_running_task(self._create_managed_task([message]))
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def _create_managed_task(
         self,
-        awaitable: Awaitable[None],
+        messages: list[BrokerMessage],
     ) -> asyncio.Task[None]:
-        """Create a broker-owned task with a bounded managed context."""
-        managed_done = asyncio.get_running_loop().create_future()
-        return asyncio.create_task(self._run_managed(awaitable, managed_done))
-
-    async def _run_managed(
-        self,
-        awaitable: Awaitable[None],
-        managed_done: asyncio.Future[None],
-    ) -> None:
-        """Run one awaitable and release its inherited managed context."""
-        context_token = self._managed_context.set(managed_done)
+        callback = self._run_accepted(messages)
         try:
-            await awaitable
-        finally:
-            self._managed_context.reset(context_token)
-            managed_done.set_result(None)
+            return asyncio.create_task(callback)
+        except BaseException:
+            callback.close()
+            raise
 
-    def _track_running_task(self, task: asyncio.Task[Any]) -> None:
-        """Track one local receiver callback until it finishes."""
+    async def _run_accepted(self, messages: list[BrokerMessage]) -> None:
+        with self._managed_work():
+            await self._execute_messages(messages)
+
+    async def _execute_messages(self, messages: list[BrokerMessage]) -> None:
+        """One failure must not discard other accepted messages."""
+        first_error: BaseException | None = None
+        for message in messages:
+            try:
+                with self._delivery(message):
+                    await self.receiver.callback(message=message.message)
+            except (Exception, asyncio.CancelledError) as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _track_running_task(self, task: asyncio.Task[None]) -> None:
         self._running_tasks.add(task)
-        task.add_done_callback(self._on_running_task_done)
-
-    def _track_inflight_send(self) -> asyncio.Future[None]:
-        """Track one accepted send until execution ownership is settled."""
-        send_done = asyncio.get_running_loop().create_future()
-        self._inflight_tasks[send_done] = asyncio.current_task()
-        return send_done
-
-    def _finish_inflight_send(self, send_done: asyncio.Future[None]) -> None:
-        """Release an accepted send after execution ownership is settled."""
-        self._inflight_tasks.pop(send_done, None)
-        if not send_done.done():
-            send_done.set_result(None)
+        task.add_done_callback(self._on_task_done)
 
     def listen(self) -> AsyncGenerator[bytes, None]:
-        """
-        Inmemory broker cannot listen.
-
-        This method throws RuntimeError if you call it.
-        Because inmemory broker cannot really listen to any of tasks.
-
-        :raises RuntimeError: if this method is called.
-        """
+        """Local tasks go straight to the receiver without a transport."""
         raise RuntimeError("Inmemory brokers cannot listen.")
 
     async def wait_all(self) -> None:
-        """
-        Wait for all currently running tasks to complete.
-
-        Useful when used in testing and you need to await all sent tasks
-        before asserting results.
-        Cancelling this waiter does not cancel accepted executions.
-        """
+        """Wait for sends and retries, then raise the first callback failure."""
         self._ensure_external_drain("wait_all")
+        await self._wait_for_idle()
+        if self._background_error is not None:
+            error, self._background_error = self._background_error, None
+            raise error
 
-        while self._inflight_tasks or self._running_tasks:
-            inflight_sends = tuple(self._inflight_tasks)
-            running_tasks = tuple(self._running_tasks)
-            await asyncio.gather(
-                *(asyncio.shield(task) for task in (*inflight_sends, *running_tasks)),
-                return_exceptions=True,
-            )
-            for send_done in inflight_sends:
-                self._inflight_tasks.pop(send_done, None)
-            for task in running_tasks:
-                self._on_running_task_done(task)
+    async def _wait_for_idle(self) -> None:
+        # A callback may enqueue retries while the current snapshot runs.
+        while self._inflight_sends or self._running_tasks:
+            await asyncio.wait((*self._inflight_sends, *self._running_tasks))
 
-        if self._running_task_error is not None:
-            task_error = self._running_task_error
-            self._running_task_error = None
-            raise task_error
-
-    def _on_running_task_done(self, task: asyncio.Task[Any]) -> None:
-        """Release a completed task and retain its first failure until drain."""
-        if task not in self._running_tasks:
-            return
-
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
         self._running_tasks.remove(task)
         try:
             task.result()
         except BaseException as exc:
-            if self._running_task_error is None:
-                self._running_task_error = exc
+            self._record_background_error(exc)
 
-    def _ensure_external_drain(self, operation: str) -> None:
-        """Reject drain calls made by work that the drain must await."""
-        managed_done = self._managed_context.get()
-        if managed_done is not None and not managed_done.done():
-            raise RuntimeError(
-                f"InMemoryBroker.{operation}() cannot be called from "
-                "a task managed by this broker.",
-            )
+    def _record_background_error(self, error: BaseException) -> None:
+        if self._background_error is None:
+            self._background_error = error
 
-        current_task = asyncio.current_task()
-        if current_task is None:
-            return
-
-        is_managed_execution = (
-            current_task in self._running_tasks
-            or current_task in self._inflight_tasks
-            or current_task in self._inflight_tasks.values()
-        )
-        if is_managed_execution:
+    def _ensure_external_drain(
+        self,
+        operation: Literal["wait_all", "startup", "shutdown"],
+    ) -> None:
+        """Reject waits on the caller's own send, execution or lifecycle hook."""
+        for op in self._operations.get():
+            if op.completion.done() or (op.lifecycle and operation == "wait_all"):
+                continue
             raise RuntimeError(
                 f"InMemoryBroker.{operation}() cannot be called from "
                 "a task managed by this broker.",
@@ -471,84 +457,126 @@ class InMemoryBroker(AsyncBroker):
         """Shut down both event phases in their legacy order."""
         return (TaskiqEvents.CLIENT_SHUTDOWN, TaskiqEvents.WORKER_SHUTDOWN)
 
-    async def shutdown(self) -> None:
-        """Drain local execution, close resources and stop the executor.
-
-        Cancellation during accepted-work drain is propagated after cleanup.
-        """
-        self._ensure_external_drain("shutdown")
-        self._accepting_tasks = False
-
-        async with self._shutdown_lock:
-            if self._shutdown_complete:
+    async def startup(self) -> None:
+        """Reopen the thread pool only after the previous shutdown finished."""
+        if (
+            self._lifecycle_lock.locked()
+            or self._lifecycle == "closing"
+            or self._shutdown_hooks
+        ):
+            raise RuntimeError(
+                "Cannot start InMemoryBroker during startup or shutdown.",
+            )
+        async with self._lifecycle_lock:
+            if self._lifecycle == "started":
                 return
-            await self._shutdown_once()
+            self._ensure_external_drain("startup")
+            if self._lifecycle == "closed":
+                self.executor = ThreadPoolExecutor(self._sync_tasks_pool_size)
+                self.receiver.executor = self.executor
+                self._lifecycle = "new"
+                self._shutdown_hooks = None
+            with self._managed_work(lifecycle=True):
+                try:
+                    await super().startup()
+                except BaseException:
+                    # A failed __aenter__ is never paired with __aexit__.
+                    try:
+                        await self._close()
+                    except (Exception, asyncio.CancelledError):
+                        logger.exception("Failed to clean up after broker startup.")
+                    raise
+            self._lifecycle = "started"
 
-    async def _shutdown_once(self) -> None:
-        """Run one retryable shutdown attempt while holding the lifecycle lock."""
-        shutdown_error = self._pending_shutdown_error
-        drain_cancelled = False
+    async def shutdown(self) -> None:
+        """Stop accepting sends and close the pool before shutting down resources."""
+        self._ensure_external_drain("shutdown")
+        async with self._lifecycle_lock:
+            with self._managed_work(lifecycle=True):
+                await self._close()
 
-        while True:
-            try:
-                with anyio.CancelScope(shield=drain_cancelled):
-                    await self.wait_all()
-            except asyncio.CancelledError as exc:
-                shutdown_error = self._remember_shutdown_error(
-                    shutdown_error,
-                    exc,
-                )
-                drain_cancelled = True
-                continue
-            except BaseException as exc:
-                shutdown_error = self._remember_shutdown_error(
-                    shutdown_error,
-                    exc,
-                )
-            break
+    async def _close(self) -> None:
+        """Retry an unfinished pool close without repeating completed hooks."""
+        deferred_cancel = None
+        if self._lifecycle != "closed":
+            self._lifecycle = "closing"
+            with anyio.CancelScope() as scope:
+                deferred_cancel = await self._drain_and_close_executor(scope)
 
-        shutdown_errors = [] if shutdown_error is None else [shutdown_error]
-        drain_cancelled = await self._shutdown_executor(
-            shutdown_errors,
-            drain_cancelled,
-        )
+        await self._run_shutdown_hooks(deferred_cancel)
+        if self._pending_shutdown_error is not None:
+            error = self._pending_shutdown_error
+            self._pending_shutdown_error = None
+            raise error
 
-        try:
-            with anyio.CancelScope(shield=drain_cancelled):
-                await super()._shutdown_resources(shutdown_errors)
-        except BaseException:
-            if shutdown_errors:
-                self._pending_shutdown_error = shutdown_errors[0]
-            raise
-
-        self._pending_shutdown_error = None
-        self._shutdown_complete = True
-        if shutdown_errors:
-            raise shutdown_errors[0]
-
-    async def _shutdown_executor(
+    async def _run_shutdown_hooks(
         self,
-        shutdown_errors: list[BaseException],
-        drain_cancelled: bool,
-    ) -> bool:
-        """Close the sync executor without blocking the event loop."""
-        if self._executor_shutdown_complete:
-            return drain_cancelled
+        deferred_cancel: asyncio.CancelledError | None,
+    ) -> None:
+        """Resume interrupted hooks without repeating completed cleanup."""
+        if self._shutdown_hooks is None:
+            self._shutdown_hooks = deque(self._iter_shutdown_hooks())
 
+        # Hooks must run in the same cancel scope as startup.
+        while self._shutdown_hooks:
+            hook = self._shutdown_hooks[0]
+            try:
+                await maybe_awaitable(hook())
+            except asyncio.CancelledError:
+                # The caller has seen cancellation. Keep only independent failures.
+                if self._pending_shutdown_error is deferred_cancel:
+                    self._pending_shutdown_error = None
+                raise
+            except Exception as exc:
+                self._record_shutdown_error(exc)
+            # A cancelled hook stays at the front for the next shutdown().
+            self._shutdown_hooks.popleft()
+
+    async def _drain_and_close_executor(
+        self,
+        scope: anyio.CancelScope,
+    ) -> asyncio.CancelledError | None:
+        """Defer cancellation while accepted work can still use broker resources."""
+        deferred_cancel = None
         while True:
             try:
-                with anyio.CancelScope(shield=drain_cancelled):
-                    await anyio.to_thread.run_sync(
-                        self.executor.shutdown,
-                        abandon_on_cancel=False,
-                    )
+                await self._wait_for_idle()
+                break
             except asyncio.CancelledError as exc:
-                self._record_shutdown_error(shutdown_errors, exc)
-                drain_cancelled = True
-                continue
-            except BaseException as exc:  # pragma: no cover
-                self._record_shutdown_error(shutdown_errors, exc)
-            break
+                deferred_cancel = deferred_cancel or exc
+                self._record_shutdown_error(exc)
+                scope.shield = True
 
-        self._executor_shutdown_complete = True
-        return drain_cancelled
+        if self._background_error is not None:
+            self._record_shutdown_error(self._background_error)
+            self._background_error = None
+
+        # The loop's default executor may be closed or be the pool we must join.
+        with ThreadPoolExecutor(max_workers=1) as closer:
+            closing = asyncio.get_running_loop().run_in_executor(
+                closer,
+                self.executor.shutdown,
+            )
+            while not closing.done():
+                try:
+                    await asyncio.wait((closing,))
+                except asyncio.CancelledError as exc:
+                    deferred_cancel = deferred_cancel or exc
+                    self._record_shutdown_error(exc)
+                    scope.shield = True
+        try:
+            closing.result()
+        except Exception as exc:
+            self._record_shutdown_error(exc)
+        else:
+            self._lifecycle = "closed"
+        return deferred_cancel
+
+    def _record_shutdown_error(self, error: BaseException) -> None:
+        if self._pending_shutdown_error is None:
+            self._pending_shutdown_error = error
+        else:
+            logger.error(
+                "Additional error while shutting down broker resources.",
+                exc_info=error,
+            )

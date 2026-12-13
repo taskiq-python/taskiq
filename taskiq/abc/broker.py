@@ -4,7 +4,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial, wraps
 from logging import getLogger
 from typing import (
@@ -26,7 +26,7 @@ from taskiq.decor import AsyncTaskiqDecoratedTask
 from taskiq.events import TaskiqEvents
 from taskiq.exceptions import SendTaskError, TaskBrokerMismatchError
 from taskiq.formatters.proxy_formatter import ProxyFormatter
-from taskiq.message import BrokerMessage
+from taskiq.message import BrokerMessage, TaskiqMessage
 from taskiq.result_backends.dummy import DummyResultBackend
 from taskiq.serializers.json_serializer import JSONSerializer
 from taskiq.state import TaskiqState
@@ -48,6 +48,7 @@ _FuncParams = ParamSpec("_FuncParams")
 _ReturnType = TypeVar("_ReturnType")
 
 EventHandler: TypeAlias = Callable[[TaskiqState], Awaitable[None] | None]
+PostSend: TypeAlias = Callable[[], Awaitable[None]]
 ShutdownHook: TypeAlias = Callable[[], Awaitable[None] | None]
 
 logger = getLogger("taskiq")
@@ -120,7 +121,6 @@ class AsyncBroker(ABC):
         self.is_worker_process = False
         # True only if broker runs in scheduler process.
         self.is_scheduler_process = False
-        self._shutdown_resource_index = 0
 
     def find_task(self, task_name: str) -> AsyncTaskiqDecoratedTask[Any, Any] | None:
         """
@@ -206,31 +206,9 @@ class AsyncBroker(ABC):
         return (TaskiqEvents.CLIENT_STARTUP,)
 
     async def shutdown(self) -> None:
-        """
-        Close the broker.
-
-        This method is called,
-        when broker is closing.
-        """
-        shutdown_errors: list[BaseException] = []
-        await self._shutdown_resources(shutdown_errors)
-
-        if shutdown_errors:
-            raise shutdown_errors[0]
-
-    async def _shutdown_resources(
-        self,
-        shutdown_errors: list[BaseException],
-    ) -> None:
-        """Close every registered resource and record failures in order."""
-        for index, shutdown_hook in enumerate(self._iter_shutdown_hooks()):
-            if index < self._shutdown_resource_index:
-                continue
-            try:
-                await maybe_awaitable(shutdown_hook())
-            except Exception as exc:
-                self._record_shutdown_error(shutdown_errors, exc)
-            self._shutdown_resource_index = index + 1
+        """Run shutdown hooks in the caller's context."""
+        for hook in self._iter_shutdown_hooks():
+            await maybe_awaitable(hook())
 
     def _iter_shutdown_hooks(self) -> Iterator[ShutdownHook]:
         """Yield lifecycle hooks in their shutdown order."""
@@ -250,43 +228,19 @@ class AsyncBroker(ABC):
             return (TaskiqEvents.WORKER_SHUTDOWN,)
         return (TaskiqEvents.CLIENT_SHUTDOWN,)
 
-    @staticmethod
-    def _remember_shutdown_error(
-        first_error: BaseException | None,
-        current_error: BaseException,
-    ) -> BaseException:
-        """Keep the first shutdown failure while cleanup continues."""
-        if first_error is None:
-            return current_error
-        logger.error(
-            "Additional error while shutting down broker resources.",
-            exc_info=current_error,
-        )
-        return first_error
-
-    @classmethod
-    def _record_shutdown_error(
-        cls,
-        shutdown_errors: list[BaseException],
-        current_error: BaseException,
-    ) -> None:
-        """Record the first failure when it occurs and log later failures."""
-        first_error = shutdown_errors[0] if shutdown_errors else None
-        remembered_error = cls._remember_shutdown_error(first_error, current_error)
-        if first_error is None:
-            shutdown_errors.append(remembered_error)
-
-    @contextmanager
-    def _send_lifecycle(self) -> Iterator[None]:
-        """Own package-internal client send work through broker handoff."""
-        yield
+    def _send_lifecycle(
+        self,
+        retry_of: TaskiqMessage | None,
+    ) -> AbstractContextManager[None]:
+        """Allow brokers to track sends from pre_send through dispatch."""
+        return nullcontext()
 
     async def _kick_with_post_send(
         self,
         message: BrokerMessage,
-        post_send: Callable[[], Awaitable[None]],
+        post_send: PostSend,
     ) -> None:
-        """Run the package-internal send boundary used by AsyncKicker."""
+        """Run post_send once the transport has accepted the message."""
         try:
             await self.kick(message)
         except Exception as exc:

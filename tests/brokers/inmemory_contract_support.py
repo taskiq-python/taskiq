@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, cast
+from typing import Any
 
 from taskiq import InMemoryBroker, TaskiqMessage, TaskiqResult
 from taskiq.abc.middleware import TaskiqMiddleware
@@ -62,29 +62,27 @@ class RecordingResultBackend(InmemoryResultBackend[Any]):
 
 
 class FailingExecutionMiddleware(TaskiqMiddleware):
-    """Raise before execution to expose background callback failures."""
+    """Fail the first callback and allow any subsequent deliveries."""
 
     def __init__(self, error: BaseException) -> None:
         super().__init__()
-        self.error = error
+        self.error: BaseException | None = error
 
     def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
-        raise self.error
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise error
+        return message
 
 
 class BlockingPostSendMiddleware(TaskiqMiddleware):
     """Pause post-send to prove execution cannot overlap it."""
 
-    def __init__(
-        self,
-        events: list[str],
-        post_send_started: asyncio.Event,
-        release_post_send: asyncio.Event,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.events = events
-        self.post_send_started = post_send_started
-        self.release_post_send = release_post_send
+        self.events: list[str] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
 
     def pre_send(self, message: TaskiqMessage) -> TaskiqMessage:
         self.events.append("pre_send")
@@ -92,8 +90,8 @@ class BlockingPostSendMiddleware(TaskiqMiddleware):
 
     async def post_send(self, message: TaskiqMessage) -> None:
         self.events.append("post_send.started")
-        self.post_send_started.set()
-        await self.release_post_send.wait()
+        self.started.set()
+        await self.release.wait()
         self.events.append("post_send.finished")
 
     def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
@@ -178,30 +176,21 @@ class BlockingShutdownResultBackend(InmemoryResultBackend[Any]):
 class CoordinatedPostSendMiddleware(TaskiqMiddleware):
     """Hold two post-send hooks at different deterministic boundaries."""
 
-    def __init__(
-        self,
-        first_task_name: str,
-        second_task_name: str,
-        first_post_send_started: asyncio.Event,
-        second_post_send_started: asyncio.Event,
-        release_second_post_send: asyncio.Event,
-    ) -> None:
+    def __init__(self, first_task_name: str, second_task_name: str) -> None:
         super().__init__()
         self.first_task_name = first_task_name
         self.second_task_name = second_task_name
-        self.first_post_send_started = first_post_send_started
-        self.second_post_send_started = second_post_send_started
-        self.release_second_post_send = release_second_post_send
+        self.first_started = asyncio.Event()
+        self.second_started = asyncio.Event()
+        self.release_second = asyncio.Event()
 
     async def post_send(self, message: TaskiqMessage) -> None:
         if message.task_name == self.first_task_name:
-            self.first_post_send_started.set()
-            await self.second_post_send_started.wait()
-            return
-
-        if message.task_name == self.second_task_name:
-            self.second_post_send_started.set()
-            await self.release_second_post_send.wait()
+            self.first_started.set()
+            await self.second_started.wait()
+        elif message.task_name == self.second_task_name:
+            self.second_started.set()
+            await self.release_second.wait()
 
 
 class FailingPostSendMiddleware(TaskiqMiddleware):
@@ -216,46 +205,38 @@ class FailingPostSendMiddleware(TaskiqMiddleware):
 
 
 class ReentrantDrainMiddleware(TaskiqMiddleware):
-    """Attempt a broker drain from the active send lifecycle."""
+    """Attempt a drain directly or from a child while the hook is active."""
 
-    def __init__(self, operation: str) -> None:
+    def __init__(self, operation: str, *, via_child: bool) -> None:
         super().__init__()
         self.operation = operation
+        self.via_child = via_child
 
     async def post_send(self, message: TaskiqMessage) -> None:
-        await getattr(self.broker, self.operation)()
-
-
-class ChildReentrantDrainMiddleware(TaskiqMiddleware):
-    """Attempt a broker drain from a child of the active send lifecycle."""
-
-    def __init__(self, operation: str) -> None:
-        super().__init__()
-        self.operation = operation
-
-    async def post_send(self, message: TaskiqMessage) -> None:
-        drain = asyncio.create_task(getattr(self.broker, self.operation)())
-        await drain
+        drain = getattr(self.broker, self.operation)()
+        if self.via_child:
+            await asyncio.create_task(drain)
+        else:
+            await drain
 
 
 class DeferredChildDrainMiddleware(TaskiqMiddleware):
-    """Drain from a child after its originating send lifecycle has ended."""
+    """Start a child in a send hook and defer its drain until the send returns."""
 
-    def __init__(self, release: asyncio.Event) -> None:
+    def __init__(self, task_name: str, operation: str = "wait_all") -> None:
         super().__init__()
-        self.release = release
-        self.drain_task: asyncio.Task[BaseException | None] | None = None
+        self.task_name = task_name
+        self.operation = operation
+        self.release = asyncio.Event()
+        self.drain_task: asyncio.Task[None] | None = None
 
     async def post_send(self, message: TaskiqMessage) -> None:
-        self.drain_task = asyncio.create_task(self._drain_after_release())
+        if message.task_name == self.task_name:
+            self.drain_task = asyncio.create_task(self._drain_after_release())
 
-    async def _drain_after_release(self) -> BaseException | None:
+    async def _drain_after_release(self) -> None:
         await self.release.wait()
-        try:
-            await cast(InMemoryBroker, self.broker).wait_all()
-        except BaseException as exc:
-            return exc
-        return None
+        await getattr(self.broker, self.operation)()
 
 
 class DrainSignallingInMemoryBroker(InMemoryBroker):
@@ -273,56 +254,49 @@ class DrainSignallingInMemoryBroker(InMemoryBroker):
         self.drain_restarted = drain_restarted
         self.drain_calls = 0
 
-    async def wait_all(self) -> None:
+    async def _wait_for_idle(self) -> None:
         self.drain_calls += 1
         if self.drain_calls == 1:
             self.drain_started.set()
         elif self.drain_restarted is not None:
             self.drain_restarted.set()
-        await super().wait_all()
+        await super()._wait_for_idle()
 
 
 class RecordingKickInMemoryBroker(InMemoryBroker):
-    """Record calls through the public kick extension point."""
+    """Record public dispatch and accept the requested number of deliveries."""
 
-    def __init__(self, *, await_inplace: bool) -> None:
+    def __init__(self, *, await_inplace: bool, copies: int) -> None:
         super().__init__(await_inplace=await_inplace)
+        self.copies = copies
         self.kick_calls = 0
 
     async def kick(self, message: BrokerMessage) -> None:
         self.kick_calls += 1
-        await super().kick(message)
+        for _ in range(self.copies):
+            await super().kick(message)
 
 
-class BlockingAfterAcceptKickInMemoryBroker(InMemoryBroker):
-    """Block a public kick override after its base send was accepted."""
-
-    def __init__(self, *, await_inplace: bool) -> None:
-        super().__init__(await_inplace=await_inplace)
-        self.accepted = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def kick(self, message: BrokerMessage) -> None:
-        await super().kick(message)
-        self.accepted.set()
-        await self.release.wait()
-
-
-class FailingAfterAcceptKickInMemoryBroker(InMemoryBroker):
-    """Fail a public kick override after its base send was accepted."""
+class InterruptedKickInMemoryBroker(RecordingKickInMemoryBroker):
+    """Raise or wait for cancellation after accepting the message."""
 
     def __init__(
         self,
-        kick_error: Exception,
+        kick_error: Exception | None,
         *,
         await_inplace: bool,
+        copies: int = 1,
     ) -> None:
-        super().__init__(await_inplace=await_inplace)
+        super().__init__(await_inplace=await_inplace, copies=copies)
+        self.accepted = asyncio.Event()
         self.kick_error = kick_error
 
     async def kick(self, message: BrokerMessage) -> None:
         await super().kick(message)
-        raise self.kick_error
+        self.accepted.set()
+        if self.kick_error is not None:
+            raise self.kick_error
+        await asyncio.Event().wait()
 
 
 class TransformingKickInMemoryBroker(InMemoryBroker):

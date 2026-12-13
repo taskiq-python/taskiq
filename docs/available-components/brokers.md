@@ -8,20 +8,27 @@ In this section we'll list officially supported brokers.
 
 ## InMemoryBroker
 
-This is a special broker for local development. It uses the same functions to
-execute tasks in the current process. Async task functions run on the event
-loop, while sync task functions use the broker's thread pool.
-By default it uses `InMemoryResultBackend` but this can be overridden.
+`InMemoryBroker` runs tasks in the current process. Async functions run on
+the event loop and sync functions run in a thread pool. The default result
+backend is `InmemoryResultBackend`.
 
-`startup()` and `shutdown()` run both the client and worker event phases because
-the broker performs both roles in one process. They also own middleware and
-result backend lifecycle. Shutdown stops accepting new local executions, waits
-for already accepted work (including active send middleware), then closes those
-resources and the synchronous task executor. A send started after shutdown is
-rejected before its `pre_send` hooks run.
-Once cleanup completes, later `shutdown()` calls do not close those resources
-again. If cancellation interrupts a lifecycle hook, it propagates immediately
-and a later call resumes cleanup from that hook.
+The broker acts as both client and worker. At startup it runs client events,
+worker events, middleware and the result backend, in that order. Repeating
+`startup()` within the same cycle has no effect. If startup fails, the broker
+attempts shutdown before propagating the original error.
+
+`shutdown()` rejects new sends before `pre_send`. It waits for active sends,
+callbacks and their local retries before closing the thread pool. It then
+runs shutdown hooks in the same order as startup. A failing hook does not
+skip the remaining hooks.
+After cleanup, repeated calls to `shutdown()` have no effect. Use `startup()`
+to start another cycle with a fresh thread pool.
+
+Cancellation while waiting for tasks or the thread pool is deferred while
+the broker drains work and closes the pool. If cancellation interrupts a
+shutdown hook, call `shutdown()` again outside the cancelled scope to resume
+at that hook. If closing the thread pool fails, retry `shutdown()` before
+restarting the broker. Completed hooks will not run again.
 
 ## ZeroMQBroker
 

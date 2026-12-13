@@ -76,20 +76,18 @@ class _RecordingSendMiddleware(TaskiqMiddleware):
 
 
 class _BlockingShutdownMiddleware(TaskiqMiddleware):
-    """Hold base broker shutdown until cancelled or explicitly released."""
+    """Observe whether the worker cancels an unfinished shutdown hook."""
 
-    def __init__(
-        self,
-        started: asyncio.Event,
-        release: asyncio.Event,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.started = started
-        self.release = release
+        self.cancelled = False
 
     async def shutdown(self) -> None:
-        self.started.set()
-        await self.release.wait()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=1)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
 
 
 class _ContextLifecycleMiddleware(TaskiqMiddleware):
@@ -174,6 +172,31 @@ async def test_kicker_preserves_external_broker_send_order() -> None:
     assert events == ["pre_send", "kick", "post_send"]
 
 
+async def test_formatter_failure_skips_kick_and_post_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    error = ValueError("invalid payload")
+    broker = _RecordingSendBroker(events).with_middlewares(
+        _RecordingSendMiddleware(events),
+    )
+
+    def fail(message: TaskiqMessage) -> BrokerMessage:
+        raise error
+
+    monkeypatch.setattr(broker.formatter, "dumps", fail)
+
+    @broker.task
+    async def task() -> None:
+        pass
+
+    with pytest.raises(SendTaskError) as exc_info:
+        await task.kiq()
+
+    assert exc_info.value.__cause__ is error
+    assert events == ["pre_send"]
+
+
 async def test_kicker_wraps_external_broker_transport_error() -> None:
     events: list[str] = []
     kick_error = RuntimeError("transport failed")
@@ -210,35 +233,26 @@ async def test_kicker_preserves_post_send_error_type() -> None:
     assert events == ["pre_send", "kick", "post_send"]
 
 
-async def test_base_shutdown_preserves_lifecycle_context() -> None:
+async def test_base_shutdown_restores_context_after_each_startup() -> None:
     lifecycle_context = ContextVar("lifecycle_context", default="outside")
     broker = _TestBroker().with_middlewares(
         _ContextLifecycleMiddleware(lifecycle_context),
     )
 
-    async with broker:
-        assert lifecycle_context.get() == "started"
+    for _ in range(2):
+        async with broker:
+            assert lifecycle_context.get() == "started"
 
-    assert lifecycle_context.get() == "outside"
+        assert lifecycle_context.get() == "outside"
 
 
 async def test_worker_timeout_cancels_base_broker_shutdown() -> None:
-    shutdown_started = asyncio.Event()
-    release_shutdown = asyncio.Event()
-    broker = _TestBroker().with_middlewares(
-        _BlockingShutdownMiddleware(shutdown_started, release_shutdown),
-    )
-    loop = asyncio.get_running_loop()
-    release_handle = loop.call_later(0.5, release_shutdown.set)
-    started_at = loop.time()
+    middleware = _BlockingShutdownMiddleware()
+    broker = _TestBroker().with_middlewares(middleware)
 
-    try:
-        await shutdown_broker(broker, timeout=0.01)
-    finally:
-        release_handle.cancel()
+    await shutdown_broker(broker, timeout=0.01)
 
-    assert shutdown_started.is_set()
-    assert loop.time() - started_at < 0.2
+    assert middleware.cancelled
 
 
 @pytest.mark.parametrize(

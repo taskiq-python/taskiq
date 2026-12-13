@@ -194,16 +194,7 @@ class SmartRetryMiddleware(TaskiqMiddleware):
                 delay,
             )
 
-            kicker: AsyncKicker[Any, Any] = (
-                AsyncKicker(
-                    task_name=message.task_name,
-                    broker=self.broker,
-                    labels=message.labels,
-                )
-                .with_task_id(message.task_id)
-                .with_labels(_retries=retries)
-            )
-
+            kicker = AsyncKicker.for_retry(self.broker, message, retries)
             await self.on_send(kicker, message, delay)
 
             if self.no_result_on_retry:
