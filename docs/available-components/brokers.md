@@ -8,9 +8,27 @@ In this section we'll list officially supported brokers.
 
 ## InMemoryBroker
 
-This is a special broker for local development. It uses the same functions to execute tasks,
-but all tasks are executed locally in the current thread.
-By default it uses `InMemoryResultBackend` but this can be overridden.
+`InMemoryBroker` runs tasks in the current process. Async functions run on
+the event loop and sync functions run in a thread pool. The default result
+backend is `InmemoryResultBackend`.
+
+The broker acts as both client and worker. At startup it runs client events,
+worker events, middleware and the result backend, in that order. Repeating
+`startup()` within the same cycle has no effect. If startup fails, the broker
+attempts shutdown before propagating the original error.
+
+`shutdown()` rejects new sends before `pre_send`. It waits for active sends,
+callbacks and their local retries before closing the thread pool. It then
+runs shutdown hooks in the same order as startup. A failing hook does not
+skip the remaining hooks.
+After cleanup, repeated calls to `shutdown()` have no effect. Use `startup()`
+to start another cycle with a fresh thread pool.
+
+Cancellation while waiting for tasks or the thread pool is deferred while
+the broker drains work and closes the pool. If cancellation interrupts a
+shutdown hook, call `shutdown()` again outside the cancelled scope to resume
+at that hook. If closing the thread pool fails, retry `shutdown()` before
+restarting the broker. Completed hooks will not run again.
 
 ## ZeroMQBroker
 
