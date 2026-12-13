@@ -60,6 +60,20 @@ def test_should_run_cron_td_offset() -> None:
             False,
         ),
         ("0 * * * *", datetime(2023, 1, 1, 0, 30, 0), None, None, False),
+        (
+            "* * * * *",
+            datetime(2023, 1, 1, 0, 0, 59, 800000),
+            None,
+            datetime(2023, 1, 1, 0, 0, 0),
+            False,
+        ),
+        (
+            "* * * * *",
+            datetime(2023, 1, 1, 0, 1, 0),
+            None,
+            datetime(2023, 1, 1, 0, 0, 59),
+            True,
+        ),
     ],
 )
 def test_is_cron_task_now(
