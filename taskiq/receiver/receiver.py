@@ -5,8 +5,7 @@ import functools
 import inspect
 import random
 import sys
-from collections import Counter
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from concurrent.futures import Executor, ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -28,8 +27,12 @@ from taskiq.result import TaskiqResult
 from taskiq.state import TaskiqState
 from taskiq.utils import maybe_awaitable
 
+if sys.version_info < (3, 13):
+    from asyncio import iscoroutinefunction
+else:
+    from inspect import iscoroutinefunction
+
 logger = getLogger(__name__)
-PY_VERSION = sys.version_info
 
 
 class _QueueSignal(Enum):
@@ -55,34 +58,70 @@ class _PrefetchState:
     owns_delivery_slot: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class _StartedCallback:
-    """A callback task and the delivery capacity transferred to it."""
+@dataclass(slots=True)
+class _CallbackState:
+    """Track shutdown across nested run_task calls in one asyncio task."""
 
-    task: asyncio.Task[Any]
-    owns_delivery_slot: bool
+    execution_depth: int = 0
+    protected: bool = False
+    cancel_target: asyncio.Task[None] | None = None
+    cancelled_depth: int | None = None
 
+    def request_shutdown(self, task: asyncio.Task[None]) -> None:
+        """Cancel once, unless the callback is using or releasing resources."""
+        self.cancel_target = task
+        self._cancel_if_pending()
 
-def _execute_sync_task_in_executor(
-    target: Callable[..., Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> Any:
-    """Execute a sync task.
+    def _cancel_if_pending(self) -> bool:
+        """Do not interrupt a finally block entered by an earlier cancellation."""
+        if (
+            self.cancel_target is None
+            or self.protected
+            or self.cancelled_depth is not None
+        ):
+            return False
+        self.cancelled_depth = self.execution_depth
+        return self.cancel_target.cancel()
 
-    This is a wrapper to ensure we pass the target function directly
-    to the executor, avoiding issues with pickling bound methods like ctx.run.
+    @contextlib.contextmanager
+    def executing(self) -> Iterator[None]:
+        """Allow shutdown to reach the parent once the cancelled call unwinds."""
+        self.execution_depth += 1
+        try:
+            yield
+        finally:
+            if self.cancelled_depth == self.execution_depth:
+                self.cancelled_depth = None
+            self.execution_depth -= 1
 
-    :param target: function to execute
-    :param args: positional arguments
-    :param kwargs: keyword arguments
-    :return: result of the function call
-    """
-    return target(*args, **kwargs)
+    @contextlib.contextmanager
+    def protect(self) -> Iterator[None]:
+        """Keep executor calls and finalization in their original task and context."""
+        was_protected = self.protected
+        self.protected = True
+        try:
+            yield
+        finally:
+            self.protected = was_protected
+            if (
+                self.cancel_target is not None
+                and not was_protected
+                and self.execution_depth
+            ):
+                # Let a returned awaitable start or a cleanup error reach its caller.
+                asyncio.get_running_loop().call_soon(self._cancel_running_call)
+
+    def _cancel_running_call(self) -> bool:
+        return self.execution_depth > 0 and self._cancel_if_pending()
+
+    async def cancel_parent_if_pending(self) -> None:
+        """Deliver deferred cancellation before the calling task resumes."""
+        if self._cancel_running_call():
+            await asyncio.sleep(0)
 
 
 class Receiver:
-    """Class that uses as a callback handler."""
+    """Receive broker messages and manage task execution and acknowledgement."""
 
     def __init__(
         self,
@@ -112,11 +151,7 @@ class Receiver:
         self.known_tasks: set[str] = set()
         self.max_tasks_to_execute = max_tasks_to_execute
         self.wait_tasks_timeout = wait_tasks_timeout
-        self._executing_tasks: Counter[asyncio.Task[Any]] = Counter()
-        self._finishing_tasks: Counter[asyncio.Task[Any]] = Counter()
-        self._sync_tasks: set[asyncio.Task[Any]] = set()
-        # Execution depth receiving cancellation, or None for a deferred request.
-        self._shutdown_cancellations: dict[asyncio.Task[Any], int | None] = {}
+        self._callbacks: dict[asyncio.Task[Any], _CallbackState] = {}
         self._listen_error: BaseException | None = None
         if max_prefetch < 0:
             raise ValueError("max_prefetch cannot be negative.")
@@ -144,23 +179,19 @@ class Receiver:
         self.sem_prefetch = asyncio.Semaphore(delivery_capacity)
         self.is_process_pool = isinstance(executor, ProcessPoolExecutor)
 
-    async def callback(  # noqa: C901, PLR0912
+    def _current_callback(self) -> _CallbackState:
+        """Direct calls outside the runner have no pending worker shutdown."""
+        task = asyncio.current_task()
+        if task is not None and task in self._callbacks:
+            return self._callbacks[task]
+        return _CallbackState()
+
+    async def callback(
         self,
         message: bytes | AckableMessage,
         raise_err: bool = False,
     ) -> None:
-        """
-        Receive new message and execute tasks.
-
-        This method is used to process message,
-        that came from brokers.
-
-        :raises Exception: if raise_err is true,
-            and exception were found while saving result.
-        :param message: received message.
-        :param raise_err: raise an error if cannot save result in
-            result_backend.
-        """
+        """Execute a delivery, optionally propagating result backend errors."""
         ack_controller = AckController(
             message.ack if isinstance(message, AckableMessage) else None,
         )
@@ -194,11 +225,7 @@ class Receiver:
         )
         for middleware in self.broker.middlewares:
             if middleware.__class__.pre_execute != TaskiqMiddleware.pre_execute:
-                taskiq_msg = await maybe_awaitable(
-                    middleware.pre_execute(
-                        taskiq_msg,
-                    ),
-                )
+                taskiq_msg = await maybe_awaitable(middleware.pre_execute(taskiq_msg))
 
         ack_time = self._get_ack_time(taskiq_msg)
         logger.info(
@@ -216,28 +243,52 @@ class Receiver:
             ack_controller=ack_controller,
         )
 
+        with self._current_callback().protect():
+            await self._finish_callback(
+                taskiq_msg,
+                result,
+                ack_controller,
+                ack_time,
+                raise_err,
+            )
+
+    async def _finish_callback(
+        self,
+        message: TaskiqMessage,
+        result: TaskiqResult[Any],
+        ack_controller: AckController,
+        ack_time: AcknowledgeType,
+        raise_err: bool,
+    ) -> None:
+        """Acknowledge at the configured point around middleware and result storage."""
         if ack_time == AcknowledgeType.WHEN_EXECUTED and ack_controller.is_ackable:
             await ack_controller.ack()
 
         for middleware in reversed(self.broker.middlewares):
             if middleware.__class__.post_execute != TaskiqMiddleware.post_execute:
-                await maybe_awaitable(middleware.post_execute(taskiq_msg, result))
+                await maybe_awaitable(middleware.post_execute(message, result))
 
-        try:
-            if not isinstance(result.error, NoResultError):
-                await self.broker.result_backend.set_result(taskiq_msg.task_id, result)
-
-                for middleware in reversed(self.broker.middlewares):
-                    if middleware.__class__.post_save != TaskiqMiddleware.post_save:
-                        await maybe_awaitable(middleware.post_save(taskiq_msg, result))
-
-        except Exception as exc:
-            logger.exception("Can't set result in result backend.")
-            if raise_err:
-                raise exc
+        if not isinstance(result.error, NoResultError):
+            try:
+                await self._save_result(message, result)
+            except Exception:
+                logger.exception("Can't set result in result backend.")
+                if raise_err:
+                    raise
 
         if ack_time == AcknowledgeType.WHEN_SAVED and ack_controller.is_ackable:
             await ack_controller.ack()
+
+    async def _save_result(
+        self,
+        message: TaskiqMessage,
+        result: TaskiqResult[Any],
+    ) -> None:
+        """Run post-save hooks only after a successful write."""
+        await self.broker.result_backend.set_result(message.task_id, result)
+        for middleware in reversed(self.broker.middlewares):
+            if middleware.__class__.post_save != TaskiqMiddleware.post_save:
+                await maybe_awaitable(middleware.post_save(message, result))
 
     def _get_ack_time(self, message: TaskiqMessage) -> AcknowledgeType:
         """
@@ -255,227 +306,116 @@ class Receiver:
                 f"Invalid ack_type label {ack_type!r} for task {message.task_name}.",
             ) from exc
 
-    async def run_task(  # noqa: C901, PLR0912, PLR0915
+    async def run_task(
         self,
         target: Callable[..., Any],
         message: TaskiqMessage,
         ack_controller: AckController | None = None,
     ) -> TaskiqResult[Any]:
-        """
-        This function actually executes functions.
-
-        It has all needed parameters in
-        message.
-
-        If the target function is async
-        it awaits it, if it's sync
-        it wraps it in run_sync and executes in
-        threadpool executor.
-
-        Also it uses LogsCollector to
-        collect logs.
-
-        :param target: function to execute.
-        :param message: received message.
-        :return: result of execution.
-        """
-        loop = asyncio.get_running_loop()
-        returned = None
-        found_exception: BaseException | None = None
-        signature = None
+        """Resolve dependencies, execute the target and finalize its result."""
         if message.task_name not in self.known_tasks:
             self._prepare_task(message.task_name, target)
-        if self.validate_params:
-            signature = self.task_signatures.get(message.task_name)
-        dependency_graph = self.dependency_graphs.get(message.task_name)
+        signature = (
+            self.task_signatures.get(message.task_name)
+            if self.validate_params
+            else None
+        )
         parse_params(signature, self.task_hints.get(message.task_name) or {}, message)
 
-        dep_ctx = None
-        # Kwargs are defined in another variable,
-        # because we want to update them with
-        # kwargs resolved by dependency injector.
-        kwargs = {}
-        if dependency_graph:
-            # Create a context for dependency resolving.
-            broker_ctx = self.broker.custom_dependency_context
-            broker_ctx.update(
+        graph = self.dependency_graphs.get(message.task_name)
+        dependencies = None
+        if graph:
+            self.broker.add_dependency_context(
                 {
                     Context: Context(message, self.broker, ack_controller),
                     TaskiqState: self.broker.state,
                 },
             )
-            dep_ctx = dependency_graph.async_ctx(
-                broker_ctx,
+            dependencies = graph.async_ctx(
+                self.broker.custom_dependency_context,
                 self.broker.dependency_overrides or None,
             )
-            # Resolve all function's dependencies.
 
-        # Start a timer.
+        state = self._current_callback()
+        error: BaseException | None = None
+        returned = None
         start_time = time()
+        with state.executing():
+            try:
+                kwargs = await dependencies.resolve_kwargs() if dependencies else {}
+                kwargs.update(message.kwargs)
+                returned = await self._invoke_target(target, message, kwargs, state)
+            except NoResultError as skipped:
+                error = skipped
+                logger.warning(
+                    "Task %s with id %s skipped setting result.",
+                    message.task_name,
+                    message.task_id,
+                )
+            except BaseException as exc:
+                error = exc
+                logger.exception("Exception found while executing function.")
 
-        check_coroutine_func = (
-            asyncio.iscoroutinefunction
-            if PY_VERSION <= (3, 13)
-            else inspect.iscoroutinefunction
-        )
-        execution_task = asyncio.current_task()
-        if execution_task is not None:
-            self._executing_tasks[execution_task] += 1
-        try:
-            # We put kwargs resolving here,
-            # to be able to catch any exception (for example ),
-            # that happen while resolving dependencies.
-            if dep_ctx:
-                kwargs = await dep_ctx.resolve_kwargs()
-            # We update kwargs with kwargs from network.
-            kwargs.update(message.kwargs)
-            is_coroutine = True
-            # If the function is a coroutine, we await it.
-            if check_coroutine_func(target):
-                target_future = target(*message.args, **kwargs)
-            else:
-                is_coroutine = False
-                if self.is_process_pool:
-                    # For ProcessPoolExecutor, we can't use ctx.run because it contains
-                    # a reference to contextvars.Context which cannot be pickled.
-                    # Instead, we call the target function directly in the executor.
-                    # Each worker process starts with its own context, so we don't need
-                    # to preserve the parent context.
-                    target_future = loop.run_in_executor(
-                        self.executor,
-                        _execute_sync_task_in_executor,
-                        target,
-                        tuple(message.args),
-                        kwargs,
-                    )
-                else:
-                    # For ThreadPoolExecutor, we can use ctx.run with functools.partial
-                    ctx = contextvars.copy_context()
-                    func = functools.partial(target, *message.args, **kwargs)
-                    target_future = loop.run_in_executor(
-                        self.executor,
-                        ctx.run,
-                        func,
-                    )
-                target_future = self._await_sync_result(target_future)
-            timeout = message.labels.get("timeout")
-            if timeout is not None:
-                if not is_coroutine:
-                    logger.warning("Timeouts for sync tasks don't work in python well.")
-
-                with anyio.fail_after(float(timeout)):
-                    target_future = await target_future
-                    if inspect.isawaitable(target_future):
-                        target_future = await target_future
-
-            else:
-                target_future = await target_future
-                if inspect.isawaitable(target_future):
-                    target_future = await target_future
-
-            returned = target_future
-        except NoResultError as no_res_exc:
-            found_exception = no_res_exc
-            logger.warning(
-                "Task %s with id %s skipped setting result.",
-                message.task_name,
-                message.task_id,
-            )
-        except BaseException as exc:
-            found_exception = exc
-            logger.exception("Exception found while executing function.")
-        finally:
-            if execution_task is not None:
-                if self._shutdown_cancellations.get(execution_task) == (
-                    self._executing_tasks[execution_task]
-                ):
-                    self._shutdown_cancellations[execution_task] = None
-                self._executing_tasks[execution_task] -= 1
-                if not self._executing_tasks[execution_task]:
-                    del self._executing_tasks[execution_task]
-        # Stop the timer.
         execution_time = time() - start_time
-        if execution_task is not None:
-            self._finishing_tasks[execution_task] += 1
-        try:
-            if dep_ctx:
-                args = (None, None, None)
-                if found_exception and self.propagate_exceptions:
-                    args = (  # type: ignore
-                        type(found_exception),
-                        found_exception,
-                        found_exception.__traceback__,
-                    )
-                await dep_ctx.close(*args)
+        with state.protect():
+            if dependencies:
+                if error is not None and self.propagate_exceptions:
+                    await dependencies.close(type(error), error, error.__traceback__)
+                else:
+                    await dependencies.close(None, None, None)
 
-            # Assemble result.
             result: TaskiqResult[Any] = TaskiqResult(
-                is_err=found_exception is not None,
+                is_err=error is not None,
                 log=None,
                 return_value=returned,
                 execution_time=round(execution_time, 2),
-                error=found_exception,
+                error=error,
                 labels=message.labels,
             )
-            # If exception is found we execute middlewares.
-            if found_exception is not None:
+            if error is not None:
                 for middleware in reversed(self.broker.middlewares):
                     if middleware.__class__.on_error != TaskiqMiddleware.on_error:
                         await maybe_awaitable(
-                            middleware.on_error(
-                                message,
-                                result,
-                                found_exception,
-                            ),
-                        )
-        finally:
-            if execution_task is not None:
-                self._finishing_tasks[execution_task] -= 1
-                if not self._finishing_tasks[execution_task]:
-                    del self._finishing_tasks[execution_task]
-                    if execution_task in self._shutdown_cancellations:
-                        asyncio.get_running_loop().call_soon(
-                            self._deliver_deferred_cancellation,
-                            execution_task,
+                            middleware.on_error(message, result, error),
                         )
 
-        if execution_task is not None and self._deliver_deferred_cancellation(
-            execution_task,
-        ):
-            await asyncio.sleep(0)
+        await state.cancel_parent_if_pending()
         return result
 
-    def _deliver_deferred_cancellation(self, task: asyncio.Task[Any]) -> bool:
-        """Deliver pending shutdown only when the task resumes execution."""
-        if (
-            task not in self._shutdown_cancellations
-            or task in self._finishing_tasks
-            or task in self._sync_tasks
-        ):
-            return False
-        if task not in self._executing_tasks or task.done():
-            del self._shutdown_cancellations[task]
-            return False
-        if self._shutdown_cancellations[task] is None:
-            self._shutdown_cancellations[task] = self._executing_tasks[task]
-            return task.cancel()
-        return False
-
-    async def _await_sync_result(self, future: asyncio.Future[Any]) -> Any:
-        """Defer receiver shutdown while the executor still uses dependencies."""
-        task = asyncio.current_task()
-        if task is not None:
-            self._sync_tasks.add(task)
-        try:
-            return await future
-        finally:
-            if task is not None:
-                self._sync_tasks.discard(task)
-                if task in self._shutdown_cancellations:
-                    asyncio.get_running_loop().call_soon(
-                        self._deliver_deferred_cancellation,
-                        task,
-                    )
+    async def _invoke_target(
+        self,
+        target: Callable[..., Any],
+        message: TaskiqMessage,
+        kwargs: dict[str, Any],
+        state: _CallbackState,
+    ) -> Any:
+        """Apply one timeout to the call and any awaitable it returns."""
+        timeout = message.labels.get("timeout")
+        deadline = (
+            anyio.fail_after(float(timeout))
+            if timeout is not None
+            else contextlib.nullcontext()
+        )
+        with deadline:
+            if iscoroutinefunction(target):
+                value = await target(*message.args, **kwargs)
+            else:
+                if timeout is not None:
+                    logger.warning("A timeout cannot stop a running synchronous task.")
+                loop = asyncio.get_running_loop()
+                call = functools.partial(target, *message.args, **kwargs)
+                # A context can be copied to another thread but cannot be pickled.
+                with state.protect():
+                    if self.is_process_pool:
+                        value = await loop.run_in_executor(self.executor, call)
+                    else:
+                        context = contextvars.copy_context()
+                        value = await loop.run_in_executor(
+                            self.executor,
+                            context.run,
+                            call,
+                        )
+            return await maybe_awaitable(value)
 
     async def listen(self, finish_event: asyncio.Event) -> None:  # pragma: no cover
         """
@@ -718,161 +658,114 @@ class Receiver:
         self,
         queue: "asyncio.Queue[_PrefetchedMessage | _QueueSignal]",
     ) -> None:
-        """
-        Run tasks.
-
-        :param queue: queue with prefetched data.
-        """
-        tasks: set[asyncio.Task[Any]] = set()
-        graceful_shutdown = False
+        """Dispatch queued messages and wait for every callback to release its slots."""
+        tasks: set[asyncio.Task[None]] = set()
         try:
             while True:
-                queued_message = await queue.get()
-                if queued_message is _QueueSignal.DONE:
-                    graceful_shutdown = True
+                message = await queue.get()
+                if message is _QueueSignal.DONE:
+                    if tasks:
+                        logger.info(
+                            "Waiting for %d running tasks to complete...",
+                            len(tasks),
+                        )
+                        await asyncio.wait(tasks, timeout=self.wait_tasks_timeout)
                     break
-                execution_semaphore = self.sem
-                owns_execution_slot = execution_semaphore is not None
-                if execution_semaphore is not None:
+                if self.sem is not None:
                     try:
-                        await execution_semaphore.acquire()
+                        await self.sem.acquire()
                     except BaseException:
-                        queue.put_nowait(queued_message)
+                        queue.put_nowait(message)
                         raise
-                started_callback = self._start_callback(
-                    queued_message,
-                    owns_execution_slot=owns_execution_slot,
-                )
-                tasks.add(started_callback.task)
-
-                started_callback.task.add_done_callback(
-                    functools.partial(
-                        self._on_callback_done,
-                        active_tasks=tasks,
-                        owns_delivery_slot=started_callback.owns_delivery_slot,
-                    ),
-                )
+                self._start_callback(message, tasks)
         except asyncio.CancelledError:
+            # The runner handles cancellation locally. The listener owns propagation.
             pass
         finally:
-            await self._drain_active_tasks(
-                tasks,
-                cancel_immediately=not graceful_shutdown,
-            )
+            if tasks:
+                await self._cancel_callbacks(tasks)
             logger.info("The runner is stopped.")
 
     async def _run_owned_callback(self, message: bytes | AckableMessage) -> None:
-        """Run one callback outside repeated listener-scope cancellation."""
+        """Isolate a callback from repeated cancellation of the listener."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._callbacks[task] = _CallbackState()
         with anyio.CancelScope(shield=True):
             await self.callback(message=message, raise_err=False)
 
-    async def _drain_active_tasks(
-        self,
-        tasks: set[asyncio.Task[Any]],
-        *,
-        cancel_immediately: bool,
-    ) -> None:
-        """Wait for callbacks and cancel work beyond the graceful boundary."""
-        tasks = set(tasks)
-        if not tasks:
-            return
+    async def _cancel_callbacks(self, tasks: set[asyncio.Task[None]]) -> None:
+        """Request cancellation once and wait for all completion handlers."""
+        for task in tasks:
+            state = self._callbacks.get(task)
+            if state is None:
+                task.cancel()  # The coroutine has not started yet.
+            else:
+                state.request_shutdown(task)
 
-        logger.info("Waiting for %d running tasks to complete...", len(tasks))
-        if cancel_immediately:
-            pending = {task for task in tasks if not task.done()}
-        else:
-            try:
-                _, pending = await asyncio.wait(
-                    tasks,
-                    timeout=self.wait_tasks_timeout,
-                )
-            except asyncio.CancelledError:
-                pending = {task for task in tasks if not task.done()}
-
-        if pending:
-            with anyio.CancelScope(shield=True):
-                await self._cancel_callback_tasks(pending)
-        logger.info("No more tasks to wait for. Shutting down.")
-
-    async def _cancel_callback_tasks(
-        self,
-        tasks: set[asyncio.Task[Any]],
-    ) -> None:
-        """Cancel execution without interrupting task finalization."""
-        cancellable_tasks = tasks.difference(self._finishing_tasks, self._sync_tasks)
-        self._shutdown_cancellations.update(
-            (task, self._executing_tasks[task] if task in cancellable_tasks else None)
-            for task in tasks
-        )
-        if cancellable_tasks:
-            logger.warning(
-                "Cancelling %d running callback tasks.",
-                len(cancellable_tasks),
-            )
-        for task in cancellable_tasks:
-            task.cancel()
-        waiter = asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            while not waiter.done():
+        # AnyIO cancels at every checkpoint. Direct Task.cancel() can still
+        # interrupt wait(), but never propagates to the callbacks it observes.
+        with anyio.CancelScope(shield=True):
+            while tasks:
                 with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(waiter)
-            waiter.result()
-        finally:
-            for task in tasks:
-                self._shutdown_cancellations.pop(task, None)
+                    await asyncio.wait(tasks)
 
     def _start_callback(
         self,
         message: _PrefetchedMessage,
-        *,
-        owns_execution_slot: bool,
-    ) -> _StartedCallback:
-        """Transfer execution and delivery capacity to a callback task."""
+        tasks: set[asyncio.Task[None]],
+    ) -> None:
+        """Transfer both slots to the completion handler without yielding."""
         owns_delivery_slot = message.owns_delivery_slot
+        if self.sem is None and owns_delivery_slot:
+            self.sem_prefetch.release()
+            owns_delivery_slot = False
+
+        callback = None
         try:
-            if self.sem is None and owns_delivery_slot:
-                self.sem_prefetch.release()
-                owns_delivery_slot = False
-            return _StartedCallback(
-                task=asyncio.create_task(
-                    self._run_owned_callback(message=message.data),
-                ),
-                owns_delivery_slot=owns_delivery_slot,
-            )
+            callback = self._run_owned_callback(message=message.data)
+            task = asyncio.create_task(callback)
         except BaseException:
-            logger.warning(
-                "Discarding 1 prefetched delivery during Receiver cleanup.",
-            )
-            if owns_delivery_slot:
-                self.sem_prefetch.release()
-            if owns_execution_slot and self.sem is not None:
-                self.sem.release()
+            if callback is not None:
+                callback.close()
+            logger.warning("Discarding 1 prefetched delivery during Receiver cleanup.")
+            self._release_callback_slots(owns_delivery_slot)
             raise
 
-    def _on_callback_done(
-        self,
-        task: asyncio.Task[Any],
-        *,
-        active_tasks: set[asyncio.Task[Any]],
-        owns_delivery_slot: bool,
-    ) -> None:
-        """Release callback capacity and retrieve unexpected failures."""
-        active_tasks.discard(task)
+        tasks.add(task)
+        task.add_done_callback(
+            functools.partial(
+                self._on_callback_done,
+                active_tasks=tasks,
+                owns_delivery_slot=owns_delivery_slot,
+            ),
+        )
+
+    def _release_callback_slots(self, owns_delivery_slot: bool) -> None:
+        """Return capacity on both failed handoff and completed execution."""
         if self.sem is not None:
             self.sem.release()
         if owns_delivery_slot:
             self.sem_prefetch.release()
+
+    def _on_callback_done(
+        self,
+        task: asyncio.Task[None],
+        *,
+        active_tasks: set[asyncio.Task[None]],
+        owns_delivery_slot: bool,
+    ) -> None:
+        """Release callback capacity and retrieve unexpected failures."""
+        active_tasks.discard(task)
+        self._callbacks.pop(task, None)
+        self._release_callback_slots(owns_delivery_slot)
         if task.cancelled():
             return
-        task_exception = task.exception()
-        if task_exception is not None:
+        error = task.exception()
+        if error is not None:
             logger.error(
                 "Receiver callback failed outside task execution handling.",
-                exc_info=(
-                    type(task_exception),
-                    task_exception,
-                    task_exception.__traceback__,
-                ),
+                exc_info=error,
             )
 
     def _record_listen_error(self, error: BaseException) -> None:

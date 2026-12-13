@@ -2,16 +2,17 @@ import asyncio
 import contextvars
 import os
 import threading
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
 import anyio
+import pytest
 from taskiq_dependencies import Depends
 
-from taskiq.abc.broker import AckableMessage
+from taskiq.acks import AckableMessage
 from taskiq.brokers.inmemory_broker import InMemoryBroker
 from taskiq.receiver.receiver import Receiver, _PrefetchedMessage, _QueueSignal
 from taskiq.state import TaskiqState
@@ -116,29 +117,47 @@ class DependencyCleanupProbe:
             self.finished.set()
 
 
-async def listen_in_scope(
-    receiver: Receiver,
-    finish_event: asyncio.Event,
-    scope: anyio.CancelScope,
-) -> None:
-    """Expose listener cancellation through a real AnyIO scope."""
-    with scope:
-        await receiver.listen(finish_event)
+StopMode = Literal["timeout", "cancel", "scope"]
 
 
-class ShieldCallCounter:
-    """Count shield calls made by one named asyncio task."""
+class RunningListener:
+    """Run a receiver through graceful shutdown, task or scope cancellation."""
 
-    def __init__(self, task_name: str) -> None:
-        self.task_name = task_name
-        self.runner_calls = 0
-        self._shield = asyncio.shield
+    def __init__(self, receiver: Receiver, mode: StopMode = "timeout") -> None:
+        self.mode = mode
+        self._finish = asyncio.Event()
+        self._scope = anyio.CancelScope()
+        self.task = asyncio.create_task(self._listen(receiver))
 
-    def __call__(self, awaitable: Awaitable[Any]) -> asyncio.Future[Any]:
-        current_task = asyncio.current_task()
-        if current_task is not None and current_task.get_name() == self.task_name:
-            self.runner_calls += 1
-        return self._shield(awaitable)
+    async def _listen(self, receiver: Receiver) -> None:
+        with self._scope:
+            await receiver.listen(self._finish)
+
+    def request_stop(self) -> None:
+        if self.mode == "timeout":
+            self._finish.set()
+        elif self.mode == "cancel":
+            self.task.cancel()
+        else:
+            self._scope.cancel()
+
+    async def wait_stopped(self, timeout: float = 1) -> None:
+        # A failed deadline must let the test release its cleanup barriers.
+        done, _ = await asyncio.wait({self.task}, timeout=timeout)
+        assert done, "Receiver did not stop in time"
+        if self.mode == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await self.task
+        else:
+            await self.task
+
+    async def close(self) -> None:
+        if not self.task.done():
+            self.task.cancel()
+            await asyncio.wait({self.task}, timeout=1)
+        assert self.task.done(), "Receiver did not finish cleanup"
+        if not self.task.cancelled():
+            self.task.result()
 
 
 class ReceiverQueue(asyncio.Queue[_PrefetchedMessage | _QueueSignal]):
@@ -226,14 +245,20 @@ class ControlledReceiver(Receiver):
         )
 
 
-async def start_callback(
+async def start_callbacks(
     receiver: ControlledReceiver,
+    count: int = 1,
 ) -> tuple[ReceiverQueue, asyncio.Task[None]]:
-    """Start one controlled callback through the real runner boundary."""
+    """Start controlled callbacks through the real runner boundary."""
     queue = ReceiverQueue()
-    await queue.put(_PrefetchedMessage(b"payload", owns_delivery_slot=False))
+    for _ in range(count):
+        queue.put_nowait(_PrefetchedMessage(b"payload", owns_delivery_slot=False))
     runner_task = asyncio.create_task(receiver.runner(queue))
-    await wait_for_signals(receiver.started_callbacks)
+    try:
+        await wait_for_signals(receiver.started_callbacks, count=count)
+    except BaseException:
+        await receiver.settle(runner_task)
+        raise
     return queue, runner_task
 
 

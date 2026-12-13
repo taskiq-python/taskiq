@@ -260,15 +260,15 @@ class WorkerArgs:
             type=float,
             default=None,
             help=(
-                "Grace period for current task callbacks before cancellation is "
-                "requested during shutdown."
+                "Seconds to wait after dispatching prefetched messages before "
+                "requesting task cancellation (default: unlimited)."
             ),
         )
         parser.add_argument(
             "--hardkill-count",
             type=int,
             default=3,
-            help="Per-worker termination-signal threshold for hard-kill handling.",
+            help="Termination signal threshold for each worker process.",
         )
         parser.add_argument(
             "--use-process-pool",

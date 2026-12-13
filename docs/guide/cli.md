@@ -141,15 +141,20 @@ taskiq worker my_module:broker
 kill -HUP <main pid>
 ```
 
-### Graceful and force shutdowns
+### Graceful and forced shutdowns
 
-If you send `SIGINT` or `SIGTERM` to the main process by pressing <kbd>Ctrl</kbd>+<kbd>C</kbd> or using the `kill` command, it will initiate the shutdown process.
-By default, it will stop fetching new messages immediately after receiving the signal but will wait for the completion of all currently executing tasks.
+On `SIGINT` or `SIGTERM`, the worker stops fetching new messages and dispatches any prefetched messages.
+If all execution slots are busy, a prefetched message must wait for a free slot.
 
-If you don't want to wait indefinitely for tasks to complete, configure `--wait-tasks-timeout` to set their graceful completion period. Once that period expires, the worker requests cancellation of asynchronous task callbacks that are still running and awaits their completion before continuing shutdown. Synchronous functions already running in a thread or process executor cannot be forcibly stopped by asyncio cancellation. Shutdown cancellation is deferred while awaiting such a call so that task dependencies remain usable until the function returns. This is not an absolute process deadline. Enforce a hard deadline through your process supervisor, with forced termination configured for the worker processes and their executor subprocesses; forced termination does not guarantee task cleanup.
+The `--wait-tasks-timeout` period starts after the worker dispatches the last prefetched message.
+By default, the worker waits indefinitely. When a configured timeout expires, it requests cancellation of running asynchronous tasks.
+The worker lets synchronous calls in threads or processes finish before releasing their dependencies.
+It also waits for dependency cleanup, post-execution middleware, result storage and final acknowledgements.
+An independent [task timeout](./getting-started.md#timeouts) can still end the wait for a synchronous call while the function continues running.
 
-::: tip Cool tip
-The `--hardkill-count` CLI argument counts termination signals received by each worker process. Additional signals sent only to the main process are not forwarded after shutdown begins.
+::: warning
+Use a process supervisor to enforce a hard deadline for workers and their subprocesses. Forced termination can interrupt cleanup.
+Each worker counts its own termination signals for `--hardkill-count`. The main process stops forwarding signals once shutdown begins.
 :::
 
 
@@ -171,8 +176,8 @@ The `--hardkill-count` CLI argument counts termination signals received by each 
 * `--max-tasks-per-child` - maximum number of tasks to be executed by a single worker process before restart.
 * `--max-fails` - Maximum number of child process exits.
 * `--shutdown-timeout` - maximum amount of time for graceful broker's shutdown in seconds (default 5).
-* `--wait-tasks-timeout` - graceful completion period for current tasks during shutdown. Cancellation is requested for callbacks still running after the period, and their cleanup is awaited. The default `None` waits without a timeout.
-* `--hardkill-count` - per-worker termination-signal threshold for the worker's hard-kill handling.
+* `--wait-tasks-timeout` - seconds to wait after dispatching prefetched messages before requesting cancellation (default: unlimited).
+* `--hardkill-count` - termination signal threshold for each worker process.
 
 ## Scheduler
 
