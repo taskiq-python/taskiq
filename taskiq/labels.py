@@ -32,6 +32,10 @@ def prepare_label(label_value: Any) -> tuple[str, int]:
     :param label_value: label value to prepare.
     :return: tuple of prepared label value and its type.
     """
+    if isinstance(label_value, enum.Enum):
+        # str() of a member gives "Class.NAME" for mixed-in enums, which no
+        # parser reads back, so the member travels as its value.
+        return prepare_label(label_value.value)
     var_type = type(label_value)
     if var_type in (int, str, float, bool):
         return str(label_value), LabelType[var_type.__name__.upper()].value
