@@ -152,6 +152,35 @@ async def test_listen_yields_messages_from_all_brokers() -> None:
     assert second.queue.qsize() == 0
 
 
+async def test_listen_closes_inner_listeners_before_returning() -> None:
+    class TrackingBroker(AsyncQueueBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.closed = asyncio.Event()
+
+        async def listen(self) -> AsyncGenerator[AckableMessage, None]:
+            self.started.set()
+            try:
+                while True:
+                    data = await self.queue.get()
+                    yield AckableMessage(data=data, ack=self.queue.task_done)
+            finally:
+                self.closed.set()
+
+    first, second = TrackingBroker(), TrackingBroker()
+    broker = MultiBroker(routing={"first": first, "second": second})
+    await first.kick(build_message())
+
+    iterator = broker.listen()
+    await asyncio.wait_for(anext(iterator), timeout=1)
+    await asyncio.wait_for(second.started.wait(), timeout=1)
+    await iterator.aclose()
+
+    assert first.closed.is_set()
+    assert second.closed.is_set()
+
+
 async def test_listen_with_single_broker() -> None:
     first = AsyncQueueBroker()
     broker = MultiBroker(routing={"first": first})
