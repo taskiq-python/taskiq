@@ -1,9 +1,11 @@
 import asyncio
 import contextvars
+import logging
 import random
+import sys
 import time
 import unittest.mock
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from typing import Any, ClassVar
@@ -233,6 +235,132 @@ async def test_run_task_exception_middlewares() -> None:
     assert result.is_err
     assert len(_TestMiddleware.found_exceptions) == 1
     assert _TestMiddleware.found_exceptions[0].__class__ is ValueError
+
+
+async def test_run_task_cancelled(caplog: pytest.LogCaptureFixture) -> None:
+    """Tests that cancelling run_task propagates and is not reported as an error."""
+    found_exceptions: list[BaseException] = []
+
+    class _TestMiddleware(TaskiqMiddleware):
+        def on_error(
+            self,
+            message: "TaskiqMessage",
+            result: "TaskiqResult[Any]",
+            exception: BaseException,
+        ) -> None:
+            found_exceptions.append(exception)
+
+    started = asyncio.Event()
+    closed: list[bool] = []
+
+    async def resource() -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            closed.append(True)
+
+    async def test_func(_: None = Depends(resource)) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    receiver = get_receiver(InMemoryBroker().with_middlewares(_TestMiddleware()))
+    task = asyncio.create_task(
+        receiver.run_task(
+            test_func,
+            TaskiqMessage(
+                task_id="",
+                task_name="",
+                labels={},
+                args=[],
+                kwargs={},
+            ),
+        ),
+    )
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+    assert closed == [True]
+    assert not found_exceptions
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Python 3.10 cannot tell it apart from a cancellation",
+)
+async def test_run_task_cancelled_error_raised_by_function() -> None:
+    """Tests that a CancelledError raised by the function itself is an error."""
+
+    async def test_func() -> None:
+        raise asyncio.CancelledError
+
+    receiver = get_receiver()
+
+    result = await receiver.run_task(
+        test_func,
+        TaskiqMessage(
+            task_id="",
+            task_name="",
+            labels={},
+            args=[],
+            kwargs={},
+        ),
+    )
+    assert result.is_err
+    assert isinstance(result.error, asyncio.CancelledError)
+
+
+@pytest.mark.parametrize(
+    ("ack_type", "expected_events"),
+    [
+        (AcknowledgeType.WHEN_RECEIVED, ["ack"]),
+        (AcknowledgeType.WHEN_EXECUTED, []),
+        (AcknowledgeType.WHEN_SAVED, []),
+    ],
+)
+async def test_callback_cancelled(
+    ack_type: AcknowledgeType,
+    expected_events: list[str],
+) -> None:
+    """Tests that a cancelled task is not saved and its message stays unacked."""
+    events: list[str] = []
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(
+            _EventResultBackend(events),
+        )
+        .with_middlewares(_EventMiddleware(events))
+    )
+    started = asyncio.Event()
+
+    @broker.task
+    async def my_task() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=ack_type)
+    broker_message = broker.formatter.dumps(my_task.kicker()._prepare_message())
+
+    task = asyncio.create_task(
+        receiver.callback(
+            AckableMessage(
+                data=broker_message.message,
+                ack=ack_callback,
+            ),
+        ),
+    )
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert events == expected_events
 
 
 async def test_callback_success() -> None:

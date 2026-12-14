@@ -133,3 +133,15 @@ async def test_wait_all() -> None:
     assert slept
     assert await task.is_ready()
     assert not broker._running_tasks
+
+
+async def test_inline_kiq_timeout() -> None:
+    broker = InMemoryBroker(await_inplace=True)
+
+    @broker.task
+    async def test_task() -> None:
+        await asyncio.Event().wait()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(test_task.kiq(), timeout=0.1)
+
