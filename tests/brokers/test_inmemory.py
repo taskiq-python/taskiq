@@ -145,3 +145,38 @@ async def test_inline_kiq_timeout() -> None:
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(test_task.kiq(), timeout=0.1)
 
+
+async def test_wait_all_skips_cancelled_tasks() -> None:
+    broker = InMemoryBroker()
+    started = asyncio.Event()
+
+    @broker.task
+    async def test_task() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    await test_task.kiq()
+    await started.wait()
+    for task in broker._running_tasks:
+        task.cancel()
+
+    await broker.wait_all()
+    assert not broker._running_tasks
+
+
+async def test_wait_all_timeout_keeps_tasks_running() -> None:
+    broker = InMemoryBroker()
+    release = asyncio.Event()
+
+    @broker.task
+    async def test_task() -> None:
+        await release.wait()
+
+    task = await test_task.kiq()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(broker.wait_all(), timeout=0.1)
+    assert broker._running_tasks
+    release.set()
+    await broker.wait_all()
+    assert await task.is_ready()
