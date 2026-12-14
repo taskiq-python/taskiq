@@ -126,17 +126,12 @@ def parse_params(
             if argnum < len(message.args):
                 # This parameter was passed positionally.
                 _parse_arg(param_name, annot, argnum, message)
-            else:
-                # The parameter was passed as a kwarg or not at all.
+            elif param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                # A keyword matching a positional-only name belongs to **kwargs.
                 _parse_kwarg(param_name, annot, message)
-        elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+        elif param.kind == inspect.Parameter.VAR_POSITIONAL and annot is not None:
             # All remaining positional arguments belong to *args.
-            if annot is None:
-                continue
             for i in range(argnum + 1, len(message.args)):
                 _parse_arg(param_name, annot, i, message)
-        else:
-            # KEYWORD_ONLY and VAR_KEYWORD parameters are matched by name.
-            if annot is None or param.kind == inspect.Parameter.VAR_KEYWORD:
-                continue
+        elif param.kind == inspect.Parameter.KEYWORD_ONLY and annot is not None:
             _parse_kwarg(param_name, annot, message)
