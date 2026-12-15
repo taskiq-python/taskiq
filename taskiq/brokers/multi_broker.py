@@ -4,6 +4,8 @@ from collections.abc import AsyncGenerator
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, NoReturn
 
+import anyio
+
 from taskiq.abc.broker import AckableMessage, AsyncBroker
 from taskiq.message import BrokerMessage
 from taskiq.utils import merge_async_iterables
@@ -222,8 +224,24 @@ class MultiBroker(AsyncBroker):
         first, then every inner broker is started.
         """
         await super().startup()
-        for inner_broker in self.brokers:
-            await inner_broker.startup()
+        started: list[AsyncBroker] = []
+        try:
+            for inner_broker in self.brokers:
+                await inner_broker.startup()
+                started.append(inner_broker)
+        except BaseException:
+            # Release successfully started resources even when startup is cancelled.
+            with anyio.CancelScope(shield=True):
+                for inner_broker in reversed(started):
+                    try:
+                        await inner_broker.shutdown()
+                    except Exception:
+                        logger.exception("Cannot shut down broker %s", inner_broker)
+                try:
+                    await super().shutdown()
+                except Exception:
+                    logger.exception("Cannot shut down composite broker")
+            raise
 
     async def shutdown(self) -> None:
         """
