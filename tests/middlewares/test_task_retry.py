@@ -369,16 +369,23 @@ async def test_retry_of_custom_exc_types_of_smart_middleware() -> None:
 
 
 @pytest.mark.parametrize(
-    "middleware_cls",
-    [SimpleRetryMiddleware, SmartRetryMiddleware],
-)
-async def test_retry_with_generator_types_of_exceptions(middleware_cls) -> None:
-    broker = InMemoryBroker().with_middlewares(
-        middleware_cls(
+    "middleware",
+    [
+        SimpleRetryMiddleware(
             default_retry_label=True,
             types_of_exceptions=(kind for kind in [ValueError]),
         ),
-    )
+        SmartRetryMiddleware(
+            default_retry_label=True,
+            default_delay=0,
+            types_of_exceptions=(kind for kind in [ValueError]),
+        ),
+    ],
+)
+async def test_retry_with_generator_types_of_exceptions(
+    middleware: SimpleRetryMiddleware | SmartRetryMiddleware,
+) -> None:
+    broker = InMemoryBroker().with_middlewares(middleware)
     runs = 0
 
     @broker.task(max_retries=3)
@@ -398,10 +405,17 @@ async def test_retry_with_generator_types_of_exceptions(middleware_cls) -> None:
     assert runs == 6
 
 
-async def test_retry_with_generator_task_types_of_exceptions() -> None:
-    broker = InMemoryBroker().with_middlewares(
+@pytest.mark.parametrize(
+    "middleware",
+    [
         SimpleRetryMiddleware(default_retry_label=True),
-    )
+        SmartRetryMiddleware(default_retry_label=True, default_delay=0),
+    ],
+)
+async def test_retry_with_generator_task_types_of_exceptions(
+    middleware: SimpleRetryMiddleware | SmartRetryMiddleware,
+) -> None:
+    broker = InMemoryBroker().with_middlewares(middleware)
     runs = 0
 
     @broker.task(
