@@ -32,7 +32,9 @@ async def test():
 
 ```
 
-`retry_on_error` enables retries for a task. `max_retries` is the maximum number of retry attempts.
+`retry_on_error` enables retries for a task. The `max_retries` limit includes
+the initial execution. For example, `max_retries=3` allows the initial
+execution and up to two retries.
 
 ### Retrying only specific exceptions
 
@@ -59,7 +61,7 @@ The `SmartRetryMiddleware` automatically retries tasks with flexible delay setti
 
 ### Key Features
 
-* **Retry Limits**: Set the maximum number of retry attempts (`max_retries`).
+* **Retry Limits**: Set the maximum number of executions, including the initial execution (`max_retries`).
 * **Delay Before Retry**: Define a fixed delay or use additional strategies.
 * **Jitter**: Adds random delay variations to distribute retries evenly and prevent simultaneous task execution.
 * **Exponential Backoff**: Increases the delay for each subsequent retry, useful for gradually recovering system performance.
@@ -95,7 +97,7 @@ async def my_task():
 ```
 
 * `retry_on_error`: Enables the retry mechanism for the specific task.
-* `max_retries`: Maximum number of retries (overrides middleware default).
+* `max_retries`: Maximum number of executions, including the initial execution (overrides the middleware default).
 * `delay`: Initial delay before retrying the task, in seconds.
 * `types_of_exceptions`: Exception types that trigger a retry for this task. Overrides the broker-wide `types_of_exceptions` passed to the middleware.
 
