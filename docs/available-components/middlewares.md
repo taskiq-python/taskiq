@@ -62,7 +62,7 @@ The `SmartRetryMiddleware` automatically retries tasks with flexible delay setti
 * **Retry Limits**: Set the maximum number of retry attempts (`max_retries`).
 * **Delay Before Retry**: Define a fixed delay or use additional strategies.
 * **Jitter**: Adds random delay variations to distribute retries evenly and prevent simultaneous task execution.
-* **Exponential Backoff**: Increases the delay for each subsequent retry, useful for gradually recovering system performance.
+* **Growing Backoff**: Multiplies the base delay by the retry number, so each retry waits longer, and caps the result at `max_delay_exponent`. With `default_delay=10` the delays are 10, 20, 30, 40 seconds and so on until the cap.
 * **Custom Schedule Source (`schedule_source`)**: Enables using a custom schedule source to manage delayed task execution.
 
 ### Middleware Integration
@@ -107,7 +107,7 @@ async def my_task():
 
 ### Usage Recommendations
 
-Use jitter and exponential backoff to avoid repetitive load peaks, especially in high-load systems. Choose appropriate `max_delay_exponent` values to prevent excessively long intervals between retries if your task execution is time-sensitive.
+Use jitter and the growing backoff to avoid repetitive load peaks, especially in high-load systems. Choose appropriate `max_delay_exponent` values to prevent excessively long intervals between retries if your task execution is time-sensitive.
 
 
 
