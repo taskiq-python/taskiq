@@ -384,7 +384,12 @@ class Receiver:
                     found_exception,
                     found_exception.__traceback__,
                 )
-            await dep_ctx.close(*args)
+            try:
+                await dep_ctx.close(*args)
+            except Exception as exc:
+                found_exception = exc
+                returned = None
+                logger.exception("Exception found while closing dependencies.")
 
         # Assemble result.
         result: TaskiqResult[Any] = TaskiqResult(
