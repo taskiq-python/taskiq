@@ -80,6 +80,21 @@ def _execute_sync_task_in_executor(
     return target(*args, **kwargs)
 
 
+def _is_cancelling() -> bool:
+    """
+    Check whether the current asyncio task is being cancelled.
+
+    It tells a cancellation apart from a CancelledError that the task
+    function raises itself. Python 3.10 cannot tell them apart.
+
+    :return: whether the current task is being cancelled.
+    """
+    if sys.version_info >= (3, 11):
+        current_task = asyncio.current_task()
+        return current_task is not None and current_task.cancelling() > 0
+    return True
+
+
 class Receiver:
     """Class that uses as a callback handler."""
 
@@ -276,6 +291,7 @@ class Receiver:
         loop = asyncio.get_running_loop()
         returned = None
         found_exception: BaseException | None = None
+        cancelled: asyncio.CancelledError | None = None
         signature = None
         if message.task_name not in self.known_tasks:
             self._prepare_task(message.task_name, target)
@@ -373,7 +389,15 @@ class Receiver:
             )
         except BaseException as exc:
             found_exception = exc
-            logger.exception("Exception found while executing function.")
+            if isinstance(exc, asyncio.CancelledError) and _is_cancelling():
+                cancelled = exc
+                logger.warning(
+                    "Task %s with id %s was cancelled.",
+                    message.task_name,
+                    message.task_id,
+                )
+            else:
+                logger.exception("Exception found while executing function.")
         # Stop the timer.
         execution_time = time() - start_time
         if dep_ctx:
@@ -385,6 +409,11 @@ class Receiver:
                     found_exception.__traceback__,
                 )
             await dep_ctx.close(*args)
+
+        # A cancelled task has no result. Its message stays unacknowledged,
+        # as after a worker crash, so the broker can deliver it again.
+        if cancelled is not None:
+            raise cancelled
 
         # Assemble result.
         result: TaskiqResult[Any] = TaskiqResult(
