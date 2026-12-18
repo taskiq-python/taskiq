@@ -182,6 +182,17 @@ class Receiver:
             if ack_controller.is_ackable:
                 await ack_controller.ack()
             return
+        try:
+            self._get_ack_time(taskiq_msg)
+        except ValueError:
+            logger.warning(
+                "Cannot read the ack type of task %s. Skipping execution.",
+                taskiq_msg.task_name,
+                exc_info=True,
+            )
+            if ack_controller.is_ackable:
+                await ack_controller.ack()
+            return
         logger.debug(
             "Function for task %s is resolved. Executing...",
             taskiq_msg.task_name,
