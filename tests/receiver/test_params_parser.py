@@ -414,3 +414,24 @@ def test_positional_params_parsed_from_kwargs() -> None:
     )
     _helper(func, msg)
     assert msg.kwargs == {"a": 1, "b": 2}
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], []), (["9"], [9])])
+def test_positional_only_name_in_kwargs(
+    args: list[str],
+    expected: list[int],
+) -> None:
+    def func(code: int = 0, /, **labels: str) -> None:
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=args,
+        kwargs={"code": "0017"},
+    )
+    _helper(func, msg)
+    assert msg.args == expected
+    assert msg.kwargs == {"code": "0017"}
