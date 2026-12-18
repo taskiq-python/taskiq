@@ -366,3 +366,57 @@ async def test_retry_of_custom_exc_types_of_smart_middleware() -> None:
         resp.raise_for_error()
 
     assert runs == 1
+
+
+@pytest.mark.parametrize(
+    "middleware_cls",
+    [SimpleRetryMiddleware, SmartRetryMiddleware],
+)
+async def test_retry_with_generator_types_of_exceptions(middleware_cls) -> None:
+    broker = InMemoryBroker().with_middlewares(
+        middleware_cls(
+            default_retry_label=True,
+            types_of_exceptions=(kind for kind in [ValueError]),
+        ),
+    )
+    runs = 0
+
+    @broker.task(max_retries=3)
+    def run_task() -> None:
+        nonlocal runs
+        runs += 1
+        raise ValueError(runs)
+
+    for _ in range(2):
+        task = await run_task.kiq()
+        resp = await task.wait_result(timeout=1)
+        with pytest.raises(ValueError):
+            resp.raise_for_error()
+
+    # Both invocations retry twice before giving up, so the generator
+    # filter must still match on the second invocation.
+    assert runs == 6
+
+
+async def test_retry_with_generator_task_types_of_exceptions() -> None:
+    broker = InMemoryBroker().with_middlewares(
+        SimpleRetryMiddleware(default_retry_label=True),
+    )
+    runs = 0
+
+    @broker.task(
+        max_retries=3,
+        types_of_exceptions=(kind for kind in [ValueError]),
+    )
+    def run_task() -> None:
+        nonlocal runs
+        runs += 1
+        raise ValueError(runs)
+
+    for _ in range(2):
+        task = await run_task.kiq()
+        resp = await task.wait_result(timeout=1)
+        with pytest.raises(ValueError):
+            resp.raise_for_error()
+
+    assert runs == 6
