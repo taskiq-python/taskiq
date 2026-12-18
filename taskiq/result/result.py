@@ -32,14 +32,14 @@ class TaskiqResult(BaseModel, Generic[_ReturnType]):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @field_serializer("error")
-    def serialize_error(self, value: BaseException) -> Any:
+    def serialize_error(self, value: BaseException | None) -> Any:
         """
         Serialize error field.
 
         :returns: Any
         :param value: exception to serialize.
         """
-        if value:
+        if value is not None:
             return prepare_exception(value, json)
 
         return None
