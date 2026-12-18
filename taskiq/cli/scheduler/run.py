@@ -87,11 +87,7 @@ def is_cron_task_now(
 
     :raises CronValueError: On invalid cron value.
     """
-    if last_run is not None:
-        seconds_spend = (now - last_run).total_seconds()
-        seconds_should_sped = timedelta(minutes=1).total_seconds()
-        if round(seconds_spend) < round(seconds_should_sped):
-            return False
+    elapsed = now - last_run if last_run is not None else None
     # If user specified cron offset we apply it.
     # If it's timedelta, we simply add the delta to current time.
     if offset and isinstance(offset, timedelta):
@@ -106,6 +102,13 @@ def is_cron_task_now(
         # tzdata on Windows).
         except (ZoneInfoNotFoundError, ModuleNotFoundError) as e:
             raise CronValueError(e) from e
+
+    # Cron runs once per matching minute, not 60 seconds after a late tick.
+    # Apply the offset before finding how far into that minute we are.
+    if elapsed is not None:
+        into_minute = timedelta(seconds=now.second, microseconds=now.microsecond)
+        if elapsed <= into_minute:
+            return False
 
     try:
         return pycron.is_now(cron_value, now)
@@ -268,11 +271,11 @@ class SchedulerLoop:
             )
 
     def _mark_cron_tasks_as_already_run(self) -> None:
-        current_minute = datetime.now(tz=timezone.utc).replace(second=0, microsecond=0)
+        now = datetime.now(tz=timezone.utc)
         for _, task_list in self.scheduled_tasks:
             for task in task_list:
                 if task.cron is not None:
-                    self.cron_tasks_last_run[task.schedule_id] = current_minute
+                    self.cron_tasks_last_run[task.schedule_id] = now
 
     def _is_schedule_ready_to_send(
         self,
