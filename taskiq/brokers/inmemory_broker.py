@@ -43,8 +43,11 @@ class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
         :param task_id: id of a task.
         :param result: result of an execution.
         """
+        if self.max_stored_results == 0:
+            return
         if (
             self.max_stored_results != -1
+            and task_id not in self.results
             and len(self.results) >= self.max_stored_results
         ):
             self.results.popitem(last=False)
@@ -94,8 +97,11 @@ class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
         :param task_id: task id
         :param progress: task execution progress
         """
+        if self.max_stored_results == 0:
+            return
         if (
             self.max_stored_results != -1
+            and task_id not in self.progress
             and len(self.progress) >= self.max_stored_results
         ):
             self.progress.popitem(last=False)

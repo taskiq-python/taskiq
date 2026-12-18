@@ -6,6 +6,9 @@ import pytest
 from taskiq import InMemoryBroker
 from taskiq.abc.middleware import TaskiqMiddleware
 from taskiq.events import TaskiqEvents
+from taskiq.brokers.inmemory_broker import InmemoryResultBackend
+from taskiq.depends.progress_tracker import TaskProgress
+from taskiq.result import TaskiqResult
 from taskiq.state import TaskiqState
 
 
@@ -133,3 +136,52 @@ async def test_wait_all() -> None:
     assert slept
     assert await task.is_ready()
     assert not broker._running_tasks
+
+
+async def test_updating_existing_progress_does_not_evict_other_tasks() -> None:
+    from taskiq.depends.progress_tracker import TaskProgress
+
+    backend = InmemoryResultBackend(max_stored_results=2)
+    await backend.set_progress("first", TaskProgress(state="STARTED", meta=0))
+    await backend.set_progress("second", TaskProgress(state="STARTED", meta=0))
+    await backend.set_progress("second", TaskProgress(state="STARTED", meta=50))
+
+    first = await backend.get_progress("first")
+    assert first is not None
+    second = await backend.get_progress("second")
+    assert second is not None
+    assert second.meta == 50
+
+
+async def test_updating_existing_result_does_not_evict_other_tasks() -> None:
+    from taskiq.result import TaskiqResult
+
+    def make_result(value: int) -> TaskiqResult[int]:
+        return TaskiqResult(
+            is_err=False,
+            log=None,
+            return_value=value,
+            execution_time=0,
+        )
+
+    backend = InmemoryResultBackend(max_stored_results=2)
+    await backend.set_result("first", make_result(1))
+    await backend.set_result("second", make_result(2))
+    await backend.set_result("second", make_result(22))
+
+    assert (await backend.get_result("first")).return_value == 1
+    assert (await backend.get_result("second")).return_value == 22
+
+
+async def test_zero_max_stored_results_stores_nothing() -> None:
+    from taskiq.depends.progress_tracker import TaskProgress
+
+    backend = InmemoryResultBackend(max_stored_results=0)
+    await backend.set_progress("task", TaskProgress(state="STARTED", meta=0))
+    await backend.set_result(
+        "task",
+        TaskiqResult(is_err=False, log=None, return_value=1, execution_time=0),
+    )
+
+    assert await backend.get_progress("task") is None
+    assert not await backend.is_result_ready("task")
