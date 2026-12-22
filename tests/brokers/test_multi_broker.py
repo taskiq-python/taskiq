@@ -290,18 +290,21 @@ async def test_receiver_processes_tasks_from_all_brokers() -> None:
     broker.with_result_backend(InmemoryResultBackend())
     executed: list[str] = []
 
-    @broker.task(labels={"queue_name": "first"})
+    @broker.task(queue_name="first")
     async def task_one() -> str:
         executed.append("one")
         return "one"
 
-    @broker.task(labels={"queue_name": "second"})
+    @broker.task(queue_name="second")
     async def task_two() -> str:
         executed.append("two")
         return "two"
 
     first_handle = await task_one.kiq()
     second_handle = await task_two.kiq()
+
+    assert first.queue.qsize() == 1
+    assert second.queue.qsize() == 1
 
     receiver = Receiver(broker=broker)
     finish_event = asyncio.Event()
