@@ -19,7 +19,7 @@ Of course we can implement a loop like this:
 ```python
     while True:
         await heavy_task.kiq(1)
-        await asyncio.sleep(timedelta(minutes=5).total_seconds)
+        await asyncio.sleep(timedelta(minutes=5).total_seconds())
 ```
 
 But if you have many schedules it may be a little painful to implement. So let me introduce you to the `TaskiqScheduler`.
