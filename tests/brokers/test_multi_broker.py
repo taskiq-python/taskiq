@@ -463,3 +463,39 @@ async def test_startup_failure_preserves_error_if_cleanup_fails() -> None:
         await broker.startup()
 
     assert events == ["failed cleanup", "composite"]
+
+
+async def test_startup_failure_preserves_error_if_shutdown_cancels_listener() -> None:
+    events: list[str] = []
+
+    class ListenerBroker(AsyncQueueBroker):
+        async def startup(self) -> None:
+            self.listener = asyncio.create_task(asyncio.sleep(60))
+
+        async def shutdown(self) -> None:
+            self.listener.cancel()
+            await self.listener
+
+    class FirstBroker(AsyncQueueBroker):
+        async def shutdown(self) -> None:
+            events.append("first")
+            await super().shutdown()
+
+    class FailingBroker(AsyncQueueBroker):
+        async def startup(self) -> None:
+            raise RuntimeError("startup failed")
+
+    broker = MultiBroker(
+        routing={
+            "first": FirstBroker(),
+            "listener": ListenerBroker(),
+            "fail": FailingBroker(),
+        },
+    )
+    broker.add_event_handler(
+        TaskiqEvents.CLIENT_SHUTDOWN,
+        lambda _: events.append("composite"),
+    )
+    with pytest.raises(RuntimeError, match="startup failed"):
+        await broker.startup()
+    assert events == ["first", "composite"]

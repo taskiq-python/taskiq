@@ -235,11 +235,11 @@ class MultiBroker(AsyncBroker):
                 for inner_broker in reversed(started):
                     try:
                         await inner_broker.shutdown()
-                    except Exception:
+                    except (Exception, anyio.get_cancelled_exc_class()):
                         logger.exception("Cannot shut down broker %s", inner_broker)
                 try:
                     await super().shutdown()
-                except Exception:
+                except (Exception, anyio.get_cancelled_exc_class()):
                     logger.exception("Cannot shut down composite broker")
             raise
 
