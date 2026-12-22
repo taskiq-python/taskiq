@@ -61,8 +61,6 @@ opentelemetry = [
   "opentelemetry-semantic-conventions (>=0.59b0,<1)",
   "psutil>=7",
 ]
-# `meteorjson` is a patched fork of `orjson` with the same API,
-# see https://github.com/taskiq-python/taskiq/issues/740
 orjson = ["meteorjson>=3.13"]
 reload = ["watchdog>=4", "gitignore-parser>=0"]
 uv = ["uvloop>=0.16.0,<1; sys_platform != 'win32'"]

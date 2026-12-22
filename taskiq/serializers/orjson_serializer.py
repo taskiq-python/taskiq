@@ -4,21 +4,13 @@ from typing import Any
 from taskiq.abc.serializer import TaskiqSerializer
 
 try:
-    # `meteorjson` is a patched fork of `orjson` with the same API.
-    # `orjson` has unpatched critical vulnerabilities, see
-    # https://github.com/taskiq-python/taskiq/issues/740
     import meteorjson
 except ImportError:
     meteorjson = None  # type: ignore
 
 
 class ORJSONSerializer(TaskiqSerializer):
-    """
-    Taskiq serializer using meteorjson library.
-
-    `meteorjson` is a drop-in replacement for `orjson`,
-    so `option` flags are the same (e.g. `meteorjson.OPT_NAIVE_UTC`).
-    """
+    """Taskiq serializer using meteorjson library."""
 
     def __init__(
         self,

@@ -1805,7 +1805,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4" },
     { name = "cbor2", marker = "extra == 'cbor'", specifier = ">=5" },
     { name = "gitignore-parser", marker = "extra == 'reload'", specifier = ">=0" },
-    { name = "meteorjson", marker = "extra == 'orjson'", specifier = ">=3.13,<4" },
+    { name = "meteorjson", marker = "extra == 'orjson'", specifier = ">=3.13" },
     { name = "msgpack", marker = "extra == 'msgpack'", specifier = ">=1.0.7" },
     { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = ">=1.38.0,<2.0.0" },
     { name = "opentelemetry-instrumentation", marker = "extra == 'opentelemetry'", specifier = ">=0.59b0,<1" },
