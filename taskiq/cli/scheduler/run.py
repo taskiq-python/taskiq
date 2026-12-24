@@ -11,6 +11,7 @@ import pycron
 from taskiq.abc.schedule_source import ScheduleSource
 from taskiq.cli.scheduler.args import SchedulerArgs
 from taskiq.cli.utils import import_object, import_tasks
+from taskiq.exceptions import SendTaskError
 from taskiq.scheduler.scheduled_task import ScheduledTask
 from taskiq.scheduler.scheduler import TaskiqScheduler
 
@@ -319,6 +320,51 @@ class SchedulerLoop:
 
         return is_ready_to_send
 
+    def _forget_time_run(self, task: ScheduledTask, now: datetime) -> bool:
+        """
+        Let a `time` schedule run again if it was not sent on this tick.
+
+        Cron and interval schedules have a next run anyway,
+        but a `time` schedule has only one.
+
+        :param task: task that was not sent.
+        :param now: time of the tick.
+        :return: True if it was `time` that made the task ready on this tick.
+        """
+        if self.time_tasks_last_run.get(task.schedule_id) != now:
+            return False
+        del self.time_tasks_last_run[task.schedule_id]
+        return True
+
+    async def _send(
+        self,
+        source: ScheduleSource,
+        task: ScheduledTask,
+        now: datetime,
+        send_timeout: float | None,
+    ) -> None:
+        try:
+            if send_timeout is not None:
+                await send_with_timeout(
+                    self.scheduler,
+                    source,
+                    task,
+                    timeout=send_timeout,
+                )
+            else:
+                await send(self.scheduler, source, task)
+        # Any other error may come after the broker has accepted the message,
+        # so a retry could send the task twice.
+        except SendTaskError:
+            if not self._forget_time_run(task, now):
+                raise
+            logger.exception(
+                "Cannot send task %s with schedule_id %s. "
+                "The next scheduler tick will retry.",
+                task.task_name,
+                task.schedule_id,
+            )
+
     async def run(  # noqa: C901
         self,
         *,
@@ -376,18 +422,11 @@ class SchedulerLoop:
                         now=now,
                     )
 
-                    if is_ready_to_send and task.schedule_id not in running_schedules:
-                        if send_timeout is not None:
-                            send_coro = send_with_timeout(
-                                self.scheduler,
-                                source,
-                                task,
-                                timeout=send_timeout,
-                            )
-                        else:
-                            send_coro = send(self.scheduler, source, task)
+                    if is_ready_to_send and task.schedule_id in running_schedules:
+                        self._forget_time_run(task, now)
+                    elif is_ready_to_send:
                         send_task = self._event_loop.create_task(
-                            send_coro,
+                            self._send(source, task, now, send_timeout),
                             # We need to set the name of the task
                             # to be able to discard its reference
                             # after it is done.
