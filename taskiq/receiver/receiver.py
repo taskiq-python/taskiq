@@ -298,8 +298,10 @@ class Receiver:
                     TaskiqState: self.broker.state,
                 },
             )
+            # Every task needs its own copy, because dependencies with
+            # use_cache=False read it later, while other tasks are running.
             dep_ctx = dependency_graph.async_ctx(
-                broker_ctx,
+                broker_ctx.copy(),
                 self.broker.dependency_overrides or None,
             )
             # Resolve all function's dependencies.
