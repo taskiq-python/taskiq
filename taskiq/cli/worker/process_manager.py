@@ -2,6 +2,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ class ReloadOneAction(ProcessActionBase):
         workers: list[Process],
         args: WorkerArgs,
         worker_func: Callable[[WorkerArgs], None],
+        shutdown_requested: threading.Event,
     ) -> None:
         """
         This action reloads a single process.
@@ -69,6 +71,7 @@ class ReloadOneAction(ProcessActionBase):
         :param workers: known children processes.
         :param args: args for new process.
         :param worker_func: function that is used to start worker processes.
+        :param shutdown_requested: set when the manager got a shutdown signal.
         """
         if self.worker_num < 0 or self.worker_num >= len(workers):
             logger.warning("Unknown worker id.")
@@ -78,8 +81,12 @@ class ReloadOneAction(ProcessActionBase):
             worker.terminate()
         except ValueError:
             logger.debug("Process %s is already terminated.", worker.name)
-        # Waiting worker shutdown.
-        worker.join()
+        # Waiting worker shutdown. Stop waiting if the manager is asked
+        # to shut down, so the queued ShutdownAction can be handled.
+        while worker.is_alive():
+            if shutdown_requested.is_set():
+                return
+            worker.join(0.1)
         event: EventType = Event()
         new_process = Process(
             target=worker_func,
@@ -183,7 +190,13 @@ class ProcessManager:
                     recursive=True,
                 )
 
-        shutdown_handler = get_signal_handler(self.action_queue, ShutdownAction())
+        self.shutdown_requested = threading.Event()
+        queue_shutdown = get_signal_handler(self.action_queue, ShutdownAction())
+
+        def shutdown_handler(signum: int, frame: Any) -> None:
+            self.shutdown_requested.set()
+            queue_shutdown(signum, frame)
+
         signal.signal(signal.SIGINT, shutdown_handler)
         signal.signal(signal.SIGTERM, shutdown_handler)
         if sys.platform != "win32":
@@ -287,10 +300,19 @@ class ProcessManager:
                             logger.warning("Max restarts reached. Exiting.")
                             # Returning error status.
                             return -1
-                    # If we just reloaded this worker, skip handling.
-                    if action.worker_num in reloaded_workers:
+                    # If we just reloaded this worker or are shutting down,
+                    # skip handling.
+                    if (
+                        action.worker_num in reloaded_workers
+                        or self.shutdown_requested.is_set()
+                    ):
                         continue
-                    action.handle(self.workers, self.args, self.worker_function)
+                    action.handle(
+                        self.workers,
+                        self.args,
+                        self.worker_function,
+                        self.shutdown_requested,
+                    )
                     reloaded_workers.add(action.worker_num)
                 elif isinstance(action, ShutdownAction):
                     logger.debug("Process manager closed, killing workers.")
