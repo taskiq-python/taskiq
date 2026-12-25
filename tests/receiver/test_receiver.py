@@ -680,6 +680,51 @@ async def test_manual_task_ack_without_ackable_message_saves_error() -> None:
     assert events == ["post_execute", "save", "post_save"]
 
 
+async def test_context_is_not_shared_between_concurrent_tasks() -> None:
+    """Not cached dependencies get the context of their own task."""
+    broker = InMemoryBroker()
+    running = 0
+    all_running = asyncio.Event()
+
+    async def wait_for_all_tasks() -> None:
+        nonlocal running
+        running += 1
+        if running == 2:
+            all_running.set()
+        await asyncio.wait_for(all_running.wait(), timeout=5)
+
+    async def ack_current(context: Context = Depends()) -> str:
+        await context.ack()
+        return context.message.task_id
+
+    seen: dict[str, str] = {}
+
+    @broker.task(ack_type="manual")
+    async def my_task(
+        name: str,
+        _: None = Depends(wait_for_all_tasks),
+        task_id: str = Depends(ack_current, use_cache=False),
+    ) -> None:
+        seen[name] = task_id
+
+    acked: list[str] = []
+    receiver = get_receiver(broker)
+
+    async def receive(task_id: str) -> None:
+        message = my_task.kicker().with_task_id(task_id)._prepare_message(task_id)
+        await receiver.callback(
+            AckableMessage(
+                data=broker.formatter.dumps(message).message,
+                ack=lambda: acked.append(task_id),
+            ),
+        )
+
+    await asyncio.gather(receive("first"), receive("second"))
+
+    assert seen == {"first": "first", "second": "second"}
+    assert sorted(acked) == ["first", "second"]
+
+
 async def test_invalid_task_ack_type_raises_before_execution() -> None:
     """Invalid task ack_type fails before task execution and acknowledgement."""
     events: list[str] = []
