@@ -33,8 +33,8 @@ class PrometheusMiddleware(TaskiqMiddleware):
 
         metrics_path = metrics_path or Path(gettempdir()) / "taskiq_worker"
 
-        if not metrics_path.exists():
-            metrics_path.mkdir(parents=True)
+        # The directory may be created concurrently by other worker processes.
+        metrics_path.mkdir(parents=True, exist_ok=True)
 
         logger.debug("Setting up multiproc dir to %s", metrics_path)
 
