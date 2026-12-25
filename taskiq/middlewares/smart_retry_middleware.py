@@ -24,7 +24,7 @@ class SmartRetryMiddleware(TaskiqMiddleware):
     - max retries
     - delay
     - jitter
-    - exponential backoff
+    - a delay that grows with each retry
     """
 
     def __init__(
@@ -47,8 +47,9 @@ class SmartRetryMiddleware(TaskiqMiddleware):
         :param no_result_on_retry: Replace result with NoResultError on retry.
         :param default_delay: Delay in seconds before retrying.
         :param use_jitter: Add random jitter to retry delay.
-        :param use_delay_exponent: Apply exponential backoff to delay.
-        :param max_delay_exponent: Maximum allowed delay when using backoff.
+        :param use_delay_exponent: Multiply the delay by the retry number on each
+            retry, capped at ``max_delay_exponent``.
+        :param max_delay_exponent: Cap for the delay when it grows with each retry.
         :param schedule_source: Schedule source to use for scheduling.
             If None, the default broker will be used.
         :param types_of_exceptions: Types of exceptions to retry from.
@@ -129,7 +130,8 @@ class SmartRetryMiddleware(TaskiqMiddleware):
         """
         Calculate retry delay.
 
-        Includes jitter and exponential backoff if enabled.
+        Includes jitter and, when ``use_delay_exponent`` is set, a delay that
+        grows with the retry number up to ``max_delay_exponent``.
 
         :param message: Task message.
         :param retries: Current retry count.
