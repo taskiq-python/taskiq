@@ -494,6 +494,38 @@ async def test_task_ack_type_when_executed_overrides_worker_ack_type() -> None:
     assert events == ["task", "ack", "post_execute", "save", "post_save"]
 
 
+async def test_task_ack_type_enum_reaches_the_worker() -> None:
+    """An AcknowledgeType given to the task decorator survives serialization."""
+    events: list[str] = []
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(
+            _EventResultBackend(events),
+        )
+        .with_middlewares(_EventMiddleware(events))
+    )
+
+    @broker.task(ack_type=AcknowledgeType.WHEN_RECEIVED)
+    async def my_task() -> int:
+        events.append("task")
+        return 1
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=AcknowledgeType.WHEN_SAVED)
+    broker_message = broker.formatter.dumps(my_task.kicker()._prepare_message())
+
+    await receiver.callback(
+        AckableMessage(
+            data=broker_message.message,
+            ack=ack_callback,
+        ),
+    )
+
+    assert events == ["ack", "task", "post_execute", "save", "post_save"]
+
+
 async def test_task_ack_type_when_saved_overrides_worker_ack_type() -> None:
     """Task ack_type label can use when_saved with an early-ack worker."""
     events: list[str] = []
@@ -680,8 +712,8 @@ async def test_manual_task_ack_without_ackable_message_saves_error() -> None:
     assert events == ["post_execute", "save", "post_save"]
 
 
-async def test_invalid_task_ack_type_raises_before_execution() -> None:
-    """Invalid task ack_type fails before task execution and acknowledgement."""
+async def test_invalid_task_ack_type_is_acked_without_execution() -> None:
+    """A message with an invalid ack_type is acked and skipped, never redelivered."""
     events: list[str] = []
     broker = InMemoryBroker()
 
@@ -703,15 +735,14 @@ async def test_invalid_task_ack_type_raises_before_execution() -> None:
         ),
     )
 
-    with pytest.raises(ValueError, match="Invalid ack_type label"):
-        await receiver.callback(
-            AckableMessage(
-                data=broker_message.message,
-                ack=ack_callback,
-            ),
-        )
+    await receiver.callback(
+        AckableMessage(
+            data=broker_message.message,
+            ack=ack_callback,
+        ),
+    )
 
-    assert events == []
+    assert events == ["ack"]
 
 
 async def test_callback_wrong_format() -> None:
