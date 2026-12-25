@@ -52,7 +52,7 @@ class MultiBroker(AsyncBroker):
     ...     default_routing_label="fast",
     ... )
 
-    >>> @broker.task(labels={"queue_name": "slow"})
+    >>> @broker.task(queue_name="slow")
     ... async def my_task() -> None: ...
 
     A single `taskiq worker` command consumes messages

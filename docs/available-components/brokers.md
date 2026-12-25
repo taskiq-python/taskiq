@@ -119,11 +119,11 @@ broker = MultiBroker(
 # tasks.py
 from my_project.broker import broker
 
-@broker.task(labels={"queue_name": "fast"})
+@broker.task(queue_name="fast")
 async def fast_task() -> None:
     ...
 
-@broker.task(labels={"queue_name": "slow"})
+@broker.task(queue_name="slow")
 async def slow_task() -> None:
     ...
 ```
