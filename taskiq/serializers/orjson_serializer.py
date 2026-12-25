@@ -4,27 +4,30 @@ from typing import Any
 from taskiq.abc.serializer import TaskiqSerializer
 
 try:
-    import orjson
+    import meteorjson
 except ImportError:
-    orjson = None  # type: ignore
+    meteorjson = None  # type: ignore
 
 
 class ORJSONSerializer(TaskiqSerializer):
-    """Taskiq serializer using orjson library."""
+    """Taskiq serializer using meteorjson library."""
 
     def __init__(
         self,
         default: Callable[[Any], Any] | None = None,
         option: int | None = None,
     ) -> None:
-        if orjson is None:
-            raise ImportError("orjson is not installed")
+        if meteorjson is None:
+            raise ImportError(
+                "meteorjson is not installed. "
+                'Install it with `pip install "taskiq[orjson]"`.',
+            )
         self.default = default
         self.option = option
 
     def dumpb(self, value: Any) -> bytes:
         """Dump value to bytes."""
-        return orjson.dumps(
+        return meteorjson.dumps(
             value,
             default=self.default,
             option=self.option,
@@ -32,4 +35,4 @@ class ORJSONSerializer(TaskiqSerializer):
 
     def loadb(self, value: bytes) -> Any:
         """Load value from bytes."""
-        return orjson.loads(value)
+        return meteorjson.loads(value)
