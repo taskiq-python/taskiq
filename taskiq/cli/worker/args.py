@@ -259,14 +259,16 @@ class WorkerArgs:
             "--wait-tasks-timeout",
             type=float,
             default=None,
-            help="Maximum time to wait for all current tasks to finish before exiting.",
+            help=(
+                "Seconds to wait after dispatching prefetched messages before "
+                "requesting task cancellation (default: unlimited)."
+            ),
         )
         parser.add_argument(
             "--hardkill-count",
             type=int,
             default=3,
-            help="Number of termination signals to the main "
-            "process before performing a hardkill.",
+            help="Termination signal threshold for each worker process.",
         )
         parser.add_argument(
             "--use-process-pool",

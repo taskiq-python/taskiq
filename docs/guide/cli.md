@@ -141,15 +141,20 @@ taskiq worker my_module:broker
 kill -HUP <main pid>
 ```
 
-### Graceful and force shutdowns
+### Graceful and forced shutdowns
 
-If you send `SIGINT` or `SIGKILL` to the main process by pressing <kbd>Ctrl</kbd>+<kbd>C</kbd> or using the `kill` command, it will initiate the shutdown process.
-By default, it will stop fetching new messages immediately after receiving the signal but will wait for the completion of all currently executing tasks.
+On `SIGINT` or `SIGTERM`, the worker stops fetching new messages and dispatches any prefetched messages.
+If all execution slots are busy, a prefetched message must wait for a free slot.
 
-If you don't want to wait too long for tasks to complete each time you shut down the worker, you can either send termination signals three times to the main process to perform a hard kill or configure the `--wait-tasks-timeout` to set a hard time limit for shutting down.
+The `--wait-tasks-timeout` period starts after the worker dispatches the last prefetched message.
+By default, the worker waits indefinitely. When a configured timeout expires, it requests cancellation of running asynchronous tasks.
+The worker lets synchronous calls in threads or processes finish before releasing their dependencies.
+It also waits for dependency cleanup, post-execution middleware, result storage and final acknowledgements.
+An independent [task timeout](./getting-started.md#timeouts) can still end the wait for a synchronous call while the function continues running.
 
-::: tip Cool tip
-The number of signals before a hard kill can be configured with the `--hardkill-count` CLI argument.
+::: warning
+Use a process supervisor to enforce a hard deadline for workers and their subprocesses. Forced termination can interrupt cleanup.
+Each worker counts its own termination signals for `--hardkill-count`. The main process stops forwarding signals once shutdown begins.
 :::
 
 
@@ -171,8 +176,8 @@ The number of signals before a hard kill can be configured with the `--hardkill-
 * `--max-tasks-per-child` - maximum number of tasks to be executed by a single worker process before restart.
 * `--max-fails` - Maximum number of child process exits.
 * `--shutdown-timeout` - maximum amount of time for graceful broker's shutdown in seconds (default 5).
-* `--wait-tasks-timeout` - if cannot read new messages from the broker or maximum number of tasks is reached, worker will wait for all current tasks to finish. This parameter sets the maximum amount of time to wait until shutdown.
-* `--hardkill-count` - Number of termination signals to the main process before performing a hardkill.
+* `--wait-tasks-timeout` - seconds to wait after dispatching prefetched messages before requesting cancellation (default: unlimited).
+* `--hardkill-count` - termination signal threshold for each worker process.
 
 ## Scheduler
 
