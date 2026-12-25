@@ -408,16 +408,21 @@ class SchedulerLoop:
             await asyncio.sleep(delay.total_seconds())
 
 
-async def _startup_scheduler(scheduler: TaskiqScheduler) -> None:
-    """Start sources and scheduler, rolling back sources if startup fails."""
+async def _startup_scheduler(
+    scheduler: TaskiqScheduler,
+    *,
+    start_scheduler: bool = True,
+) -> None:
+    """Start sources and optionally the scheduler, rolling back failed startup."""
     started_sources: list[ScheduleSource] = []
     try:
         for source in scheduler.sources:
             await source.startup()
             started_sources.append(source)
 
-        logger.info("Starting scheduler.")
-        await scheduler.startup()
+        if start_scheduler:
+            logger.info("Starting scheduler.")
+            await scheduler.startup()
     except (Exception, asyncio.CancelledError):
         # Only completed startups have a matching shutdown contract.
         for source in reversed(started_sources):
