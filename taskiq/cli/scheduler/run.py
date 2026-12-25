@@ -76,6 +76,14 @@ class CronValueError(Exception):
     """Raised on invalid cron value."""
 
 
+def _runs_every_hour(cron_value: str) -> bool:
+    """Whether the hour field of a cron expression matches every hour."""
+    _, hour, *_ = cron_value.split(" ")
+    return all(
+        pycron.is_now(f"* {hour} * * *", datetime(2000, 1, 1, h)) for h in range(24)
+    )
+
+
 def is_cron_task_now(
     cron_value: str,
     now: datetime,
@@ -92,6 +100,7 @@ def is_cron_task_now(
         seconds_should_sped = timedelta(minutes=1).total_seconds()
         if round(seconds_spend) < round(seconds_should_sped):
             return False
+    repeated_hour = False
     # If user specified cron offset we apply it.
     # If it's timedelta, we simply add the delta to current time.
     if offset and isinstance(offset, timedelta):
@@ -106,8 +115,16 @@ def is_cron_task_now(
         # tzdata on Windows).
         except (ZoneInfoNotFoundError, ModuleNotFoundError) as e:
             raise CronValueError(e) from e
+        # When DST ends, an hour of local time happens twice and the
+        # second pass has fold=1.
+        repeated_hour = now.fold == 1
 
     try:
+        # A schedule on fixed hours already ran in the first pass of a
+        # repeated hour, so skip the second. Schedules that run every
+        # hour follow real time, as before.
+        if repeated_hour and not _runs_every_hour(cron_value):
+            return False
         return pycron.is_now(cron_value, now)
     except ValueError as e:
         raise CronValueError(e) from e
