@@ -37,7 +37,10 @@ def to_tz_aware(time: datetime) -> datetime:
     return time
 
 
-async def get_schedules(source: ScheduleSource) -> list[ScheduledTask]:
+async def get_schedules(
+    source: ScheduleSource,
+    known_ids: dict[int, set[ScheduleId]] | None = None,
+) -> list[ScheduledTask]:
     """
     Get schedules from source.
 
@@ -45,16 +48,22 @@ async def get_schedules(source: ScheduleSource) -> list[ScheduledTask]:
     logged and an empty list will be returned.
 
     :param source: source to get schedules from.
+    :param known_ids: schedule IDs from each source's last successful read.
     """
     try:
-        return await source.get_schedules()
+        tasks = await source.get_schedules()
     except Exception:
         logger.exception("Cannot update schedules with source: %s", source)
         return []
 
+    if known_ids is not None:
+        known_ids[id(source)] = {task.schedule_id for task in tasks}
+    return tasks
+
 
 async def get_all_schedules(
     scheduler: TaskiqScheduler,
+    known_ids: dict[int, set[ScheduleId]] | None = None,
 ) -> list[tuple[ScheduleSource, list[ScheduledTask]]]:
     """
     Task to update all schedules.
@@ -64,11 +73,12 @@ async def get_all_schedules(
     of (source, tasks) pairs.
 
     :param scheduler: current scheduler.
+    :param known_ids: schedule IDs from each source's last successful read.
     :return: list of (source, tasks) pairs.
     """
     logger.debug("Started schedule update.")
     schedules: list[list[ScheduledTask]] = await asyncio.gather(
-        *[get_schedules(source) for source in scheduler.sources],
+        *[get_schedules(source, known_ids) for source in scheduler.sources],
     )
     return list(zip(scheduler.sources, schedules, strict=True))
 
@@ -230,6 +240,7 @@ class SchedulerLoop:
         self.interval_tasks_last_run: dict[ScheduleId, datetime] = {}
         self.time_tasks_last_run: dict[ScheduleId, datetime] = {}
 
+        self._known_ids: dict[int, set[ScheduleId]] = {}
         self.scheduled_tasks: list[tuple[ScheduleSource, list[ScheduledTask]]] = []
         self.scheduled_tasks_updated_at: datetime | None = None
         self._update_schedules_task_future: asyncio.Task[Any] | None = None
@@ -240,7 +251,8 @@ class SchedulerLoop:
         new_schedules_ids: set[ScheduleId] = set()
         for source, task_list in self.scheduled_tasks:
             logger.debug("Got %d schedules from source %s.", len(task_list), source)
-            new_schedules_ids.update({t.schedule_id for t in task_list})
+            # A failed read disables dispatch but does not confirm deletion.
+            new_schedules_ids.update(self._known_ids.get(id(source), ()))
 
         # Deleting irrelevant scheduled tasks so they don't take up memory.
         for id_ in self.cron_tasks_last_run.keys() - new_schedules_ids:
@@ -262,7 +274,7 @@ class SchedulerLoop:
             )
         else:
             self._update_schedules_task_future = self._event_loop.create_task(
-                get_all_schedules(self.scheduler),
+                get_all_schedules(self.scheduler, self._known_ids),
             )
             self._update_schedules_task_future.add_done_callback(
                 self._update_schedules_task_future_callback,
@@ -399,7 +411,7 @@ class SchedulerLoop:
 
         running_schedules: dict[ScheduleId, asyncio.Task[Any]] = {}
 
-        self.scheduled_tasks = await get_all_schedules(self.scheduler)
+        self.scheduled_tasks = await get_all_schedules(self.scheduler, self._known_ids)
         self.scheduled_tasks_updated_at = datetime.now(tz=timezone.utc)
 
         if skip_first_run:
