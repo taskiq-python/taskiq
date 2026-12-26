@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from taskiq import InMemoryBroker, ScheduleSource
-from taskiq.cli.scheduler.run import get_all_schedules
+from taskiq.cli.scheduler.run import SchedulerLoop, get_all_schedules
 from taskiq.scheduler.scheduled_task import ScheduledTask
 from taskiq.scheduler.scheduler import TaskiqScheduler
 
@@ -80,3 +80,42 @@ async def test_get_schedules_error() -> None:
         (source1, source1.schedules),
         (source2, []),
     ]
+
+
+async def test_failed_refresh_preserves_last_run_until_source_recovers() -> None:
+    now = datetime.now(tz=timezone.utc)
+    task = ScheduledTask(
+        task_name="a",
+        labels={},
+        args=[],
+        kwargs={},
+        time=now,
+    )
+    removed = task.model_copy(update={"schedule_id": "removed"})
+    source = DummySource([task])
+    healthy = DummySource([removed])
+    loop = SchedulerLoop(TaskiqScheduler(InMemoryBroker(), [source, healthy]))
+
+    async def refresh() -> None:
+        await loop._update_scheduled_tasks()
+        assert loop._update_schedules_task_future is not None
+        await loop._update_schedules_task_future
+
+    await refresh()
+    assert loop._is_schedule_ready_to_send(task, now)
+    assert loop._is_schedule_ready_to_send(removed, now)
+
+    source.schedules = ConnectionError("unavailable")
+    healthy.schedules = []
+    await refresh()
+    await refresh()
+    assert loop.scheduled_tasks == [(source, []), (healthy, [])]
+    assert removed.schedule_id not in loop.time_tasks_last_run
+
+    source.schedules = [task]
+    await refresh()
+    assert not loop._is_schedule_ready_to_send(task, now + timedelta(minutes=1))
+
+    source.schedules = []
+    await refresh()
+    assert not loop.time_tasks_last_run
