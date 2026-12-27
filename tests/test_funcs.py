@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -42,3 +43,15 @@ async def test_gather_result_backend_error() -> None:
 
     with pytest.raises(ResultIsReadyError):
         await gather(task1, task2)
+
+
+async def test_gather_does_not_sleep_after_final_result() -> None:
+    """Test that gather returns immediately once all results are ready."""
+    rb_mock = AsyncMock()
+    rb_mock.is_result_ready.return_value = True
+    rb_mock.get_result.return_value = 1
+
+    task: AsyncTaskiqTask[Any] = AsyncTaskiqTask(task_id="1", result_backend=rb_mock)
+
+    result = await asyncio.wait_for(gather(task, periodicity=5), timeout=0.5)
+    assert result == (1,)  # type: ignore
