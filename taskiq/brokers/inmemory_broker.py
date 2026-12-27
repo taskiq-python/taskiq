@@ -45,6 +45,7 @@ class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
         """
         if (
             self.max_stored_results != -1
+            and task_id not in self.results
             and len(self.results) >= self.max_stored_results
         ):
             self.results.popitem(last=False)
@@ -96,6 +97,7 @@ class InmemoryResultBackend(AsyncResultBackend[_ReturnType]):
         """
         if (
             self.max_stored_results != -1
+            and task_id not in self.progress
             and len(self.progress) >= self.max_stored_results
         ):
             self.progress.popitem(last=False)

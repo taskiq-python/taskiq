@@ -5,7 +5,10 @@ import pytest
 
 from taskiq import InMemoryBroker
 from taskiq.abc.middleware import TaskiqMiddleware
+from taskiq.brokers.inmemory_broker import InmemoryResultBackend
+from taskiq.depends.progress_tracker import TaskProgress
 from taskiq.events import TaskiqEvents
+from taskiq.result import TaskiqResult
 from taskiq.state import TaskiqState
 
 
@@ -133,3 +136,39 @@ async def test_wait_all() -> None:
     assert slept
     assert await task.is_ready()
     assert not broker._running_tasks
+
+
+async def test_updating_stored_task_does_not_evict_another_task() -> None:
+    backend: InmemoryResultBackend[int] = InmemoryResultBackend(
+        max_stored_results=2,
+    )
+    await backend.set_progress("first", TaskProgress(state="STARTED", meta=0))
+    await backend.set_progress("second", TaskProgress(state="STARTED", meta=0))
+    await backend.set_progress("second", TaskProgress(state="STARTED", meta=50))
+
+    first_progress = await backend.get_progress("first")
+    assert first_progress is not None
+    assert first_progress.meta == 0
+    second_progress = await backend.get_progress("second")
+    assert second_progress is not None
+    assert second_progress.meta == 50
+
+    def make_result(value: int) -> TaskiqResult[int]:
+        return TaskiqResult(
+            is_err=False,
+            return_value=value,
+            execution_time=0,
+        )
+
+    await backend.set_result("first", make_result(1))
+    await backend.set_result("second", make_result(2))
+    await backend.set_result("second", make_result(3))
+
+    assert (await backend.get_result("first")).return_value == 1
+    assert (await backend.get_result("second")).return_value == 3
+
+    # Adding a new task to a full backend still evicts the oldest entry.
+    await backend.set_progress("third", TaskProgress(state="STARTED", meta=0))
+    assert await backend.get_progress("first") is None
+    await backend.set_result("third", make_result(4))
+    assert not await backend.is_result_ready("first")
