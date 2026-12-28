@@ -81,6 +81,11 @@ async def manually_acked_task(context: Context = TaskiqDepends()) -> None:
 If a task has no `ack_type` label, the worker-level `--ack-type` value is used.
 Manual acknowledgement requires a broker that yields `AckableMessage`.
 
+A cancelled task has no result. If the asyncio task running it is cancelled, the worker doesn't save a result,
+doesn't call the `on_error` and `post_execute` middleware hooks and doesn't acknowledge the message.
+As after a worker crash, brokers that redeliver unacknowledged messages run the task again,
+unless it was already acknowledged `when_received`.
+
 ### Type casts
 
 One of the features taskiq has is automatic type casts. For example you have a type-hinted task like this:

@@ -187,11 +187,16 @@ class InMemoryBroker(AsyncBroker):
         Wait for all currently running tasks to complete.
 
         Useful when used in testing and you need to await all sent tasks
-        before asserting results.
+        before asserting results. Cancelled tasks are skipped, and cancelling
+        this wait doesn't cancel the tasks.
         """
         to_await = list(self._running_tasks)
+        if not to_await:
+            return
+        await asyncio.wait(to_await)
         for task in to_await:
-            await task
+            if not task.cancelled():
+                task.result()
 
     async def startup(self) -> None:
         """Runs startup events for client and worker side."""
