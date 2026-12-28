@@ -88,3 +88,81 @@ def test_is_cron_task_now_invalid_offset_string(offset: str) -> None:
             now=datetime.now(timezone.utc),
             offset=offset,
         )
+
+
+def _utc(year: int, month: int, day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+
+
+def _runs(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
+    """Step one minute at a time like the scheduler and collect run times."""
+    runs: list[datetime] = []
+    now = start
+    while now < end:
+        last_run = runs[-1] if runs else None
+        if is_cron_task_now(cron, now=now, offset=tz, last_run=last_run):
+            runs.append(now)
+        now += timedelta(minutes=1)
+    return runs
+
+
+# On 2026-11-01 New York goes from 01:59 EDT back to 01:00 EST,
+# so local 01:00-01:59 happens at 05:00-05:59 UTC and again at 06:00-06:59 UTC.
+NY = "America/New_York"
+NY_FALL_BACK = (_utc(2026, 11, 1, 4), _utc(2026, 11, 1, 8))
+
+
+@pytest.mark.parametrize(
+    ("cron", "expected"),
+    [
+        ("0 1 * * *", [_utc(2026, 11, 1, 5)]),
+        ("0,30 1 * * *", [_utc(2026, 11, 1, 5), _utc(2026, 11, 1, 5, 30)]),
+        ("*/30 1 * * *", [_utc(2026, 11, 1, 5), _utc(2026, 11, 1, 5, 30)]),
+        ("0 1,2 * * *", [_utc(2026, 11, 1, 5), _utc(2026, 11, 1, 7)]),
+    ],
+)
+def test_cron_str_offset_fixed_hour_runs_once_on_dst_fall_back(
+    cron: str,
+    expected: list[datetime],
+) -> None:
+    assert _runs(cron, NY, *NY_FALL_BACK) == expected
+
+
+@pytest.mark.parametrize(
+    ("cron", "expected_count"),
+    [
+        # 00:00 EDT, 01:00 EDT, 01:00 EST, 02:00 EST
+        ("0 * * * *", 4),
+        ("*/15 * * * *", 16),
+    ],
+)
+def test_cron_str_offset_every_hour_follows_real_time_on_dst_fall_back(
+    cron: str,
+    expected_count: int,
+) -> None:
+    runs = _runs(cron, NY, *NY_FALL_BACK)
+    assert len(runs) == expected_count
+    assert _utc(2026, 11, 1, 6) in runs
+
+
+def test_cron_str_offset_fixed_hour_on_normal_day() -> None:
+    runs = _runs("0 1 * * *", NY, _utc(2026, 11, 2, 4), _utc(2026, 11, 2, 8))
+    assert runs == [_utc(2026, 11, 2, 6)]
+
+
+def test_cron_str_offset_hour_step_runs_once_on_dst_fall_back() -> None:
+    # '*/2' does not match every hour, so it counts as fixed hours.
+    # On 2026-10-25 Berlin goes from 02:59 CEST back to 02:00 CET,
+    # so local 02:00 happens at 00:00 UTC and again at 01:00 UTC.
+    runs = _runs(
+        "0 */2 * * *",
+        "Europe/Berlin",
+        _utc(2026, 10, 24, 22),
+        _utc(2026, 10, 25, 4),
+    )
+    # 00:00 CEST, 02:00 CEST, 04:00 CET
+    assert runs == [
+        _utc(2026, 10, 24, 22),
+        _utc(2026, 10, 25, 0),
+        _utc(2026, 10, 25, 3),
+    ]
