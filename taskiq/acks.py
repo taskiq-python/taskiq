@@ -1,3 +1,4 @@
+import asyncio
 import enum
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -63,6 +64,7 @@ class AckController:
     def __init__(self, ack: Callable[[], Awaitable[None] | None] | None) -> None:
         self._ack = ack
         self.is_acked = False
+        self._lock = asyncio.Lock()
 
     @property
     def is_ackable(self) -> bool:
@@ -73,7 +75,8 @@ class AckController:
         """Acknowledge the current message once."""
         if self._ack is None:
             raise RuntimeError("Current message is not ackable.")
-        if self.is_acked:
-            return
-        await maybe_awaitable(self._ack())
-        self.is_acked = True
+        async with self._lock:
+            if self.is_acked:
+                return
+            await maybe_awaitable(self._ack())
+            self.is_acked = True
