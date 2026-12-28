@@ -1,7 +1,9 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
+from freezegun import freeze_time
 
 from taskiq import ScheduleSource, TaskiqScheduler
 from taskiq.abc.broker import AsyncBroker
@@ -190,3 +192,24 @@ async def test_normal_shutdown(broker: AsyncMock, loop_run: AsyncMock) -> None:
     broker.startup.assert_awaited_once()
     broker.shutdown.assert_awaited_once()
     loop_run.assert_awaited_once()
+
+
+async def test_skip_first_run_uses_cron_minute(broker: AsyncMock) -> None:
+    source = RecordingSource("tasks", [])
+    loop = SchedulerLoop(TaskiqScheduler(broker, sources=[source]))
+    task = ScheduledTask(
+        task_name="job",
+        labels={},
+        args=[],
+        kwargs={},
+        cron="* * * * *",
+        cron_offset=timedelta(seconds=30),
+    )
+    loop.scheduled_tasks = [(source, [task])]
+    start = datetime(2023, 1, 1, 0, 0, 45, tzinfo=timezone.utc)
+    with freeze_time(start):
+        loop._mark_cron_tasks_as_already_run()
+
+    # UTC rolls over after 15 seconds, but the next cron minute starts after 45.
+    assert not loop._is_schedule_ready_to_send(task, start + timedelta(seconds=15))
+    assert loop._is_schedule_ready_to_send(task, start + timedelta(seconds=45))
