@@ -9,6 +9,7 @@ from functools import wraps
 from typing import Any, ClassVar
 
 import pytest
+from freezegun import freeze_time
 from taskiq_dependencies import Depends
 
 from taskiq.abc.broker import AckableMessage, AsyncBroker
@@ -155,6 +156,19 @@ async def test_run_task_exception() -> None:
     )
     assert result.return_value is None
     assert result.is_err
+
+
+async def test_execution_time_when_wall_clock_moves_backwards() -> None:
+    async def task() -> None:
+        clock.tick(-60)
+
+    receiver = get_receiver()
+    message = TaskiqMessage(task_id="", task_name="", labels={}, args=[], kwargs={})
+    with freeze_time("2026-01-01", real_asyncio=True) as clock:
+        result = await receiver.run_task(task, message)
+
+    assert not result.is_err
+    assert result.execution_time >= 0
 
 
 async def test_run_timeouts() -> None:
