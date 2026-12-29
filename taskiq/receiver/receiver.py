@@ -10,7 +10,6 @@ from concurrent.futures import Executor, ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import Enum, auto
 from logging import getLogger
-from time import time
 from typing import Any, get_type_hints
 
 import anyio
@@ -307,7 +306,7 @@ class Receiver:
             # Resolve all function's dependencies.
 
         # Start a timer.
-        start_time = time()
+        start_time = loop.time()
 
         check_coroutine_func = (
             asyncio.iscoroutinefunction
@@ -377,7 +376,7 @@ class Receiver:
             found_exception = exc
             logger.exception("Exception found while executing function.")
         # Stop the timer.
-        execution_time = time() - start_time
+        execution_time = loop.time() - start_time
         if dep_ctx:
             args = (None, None, None)
             if found_exception and self.propagate_exceptions:
