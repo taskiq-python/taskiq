@@ -71,11 +71,14 @@ But this can be easily changed by creating your own implementation of the Taskiq
 
 ### Serializers
 
-Serializers define the format of the message but not the structure. For example, if you want to use msgpack or ORJson to serialize your message, you should update the serializer of your broker.
+Serializers define the format of the message but not the structure. For example, if you want to use msgpack or orjson to serialize your message, you should update the serializer of your broker.
 
 By default, Taskiq uses JSON serializer. But we also have some implementations of other serializers:
 
-* ORJSONSerializer - faster [JSON implementation](https://pypi.org/project/orjson/). Also, it supports datetime and UUID serialization.
+* ORJSONSerializer - faster [JSON implementation](https://pypi.org/project/meteorjson/). Also, it supports datetime and UUID serialization.
+  It uses [meteorjson](https://github.com/trailofbits/meteorjson), a patched fork of `orjson` with the same API,
+  because `orjson` has [unpatched critical vulnerabilities](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
+  If you pass `option` flags to the serializer, take them from `meteorjson` (e.g. `meteorjson.OPT_NAIVE_UTC`).
 * MSGPackSerializer - [MsgPack](https://pypi.org/project/msgpack/) format serializer. It might be useful to send less data over the network.
 * CBORSerializer - [CBOR](https://pypi.org/project/cbor2/) format serializer. It also has a smaller size than JSON.
 

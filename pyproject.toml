@@ -61,7 +61,7 @@ opentelemetry = [
   "opentelemetry-semantic-conventions (>=0.59b0,<1)",
   "psutil>=7",
 ]
-orjson = ["orjson>=3"]
+orjson = ["meteorjson>=3.13"]
 reload = ["watchdog>=4", "gitignore-parser>=0"]
 uv = ["uvloop>=0.16.0,<1; sys_platform != 'win32'"]
 zmq = ["pyzmq>=26"]
