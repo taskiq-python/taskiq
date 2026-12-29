@@ -409,7 +409,10 @@ class SchedulerLoop:
 
         while True:
             now = datetime.now(tz=timezone.utc)
-            next_run = (now + loop_interval).replace(microsecond=0)
+            next_run = now + loop_interval
+            # Align whole-second ticks without truncating fractional intervals.
+            if not loop_interval.microseconds:
+                next_run = next_run.replace(microsecond=0)
 
             if now - self.scheduled_tasks_updated_at >= update_interval:
                 await self._update_scheduled_tasks()

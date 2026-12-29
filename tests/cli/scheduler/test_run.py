@@ -1,10 +1,12 @@
 import asyncio
-from unittest.mock import AsyncMock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from taskiq import ScheduleSource, TaskiqScheduler
 from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.scheduler import run as scheduler_run
 from taskiq.cli.scheduler.args import SchedulerArgs
 from taskiq.cli.scheduler.run import SchedulerLoop, run_scheduler
 from taskiq.scheduler.scheduled_task import ScheduledTask
@@ -190,3 +192,26 @@ async def test_normal_shutdown(broker: AsyncMock, loop_run: AsyncMock) -> None:
     broker.startup.assert_awaited_once()
     broker.shutdown.assert_awaited_once()
     loop_run.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("interval_ms", "expected_delay"),
+    [(250, 0.2), (1500, 1.45), (1000, 0.85)],
+)
+async def test_scheduler_tick_delay(
+    broker: AsyncMock,
+    interval_ms: int,
+    expected_delay: float,
+) -> None:
+    loop = SchedulerLoop(TaskiqScheduler(broker, []))
+    now = datetime(2026, 1, 1, microsecond=100_000, tzinfo=timezone.utc)
+    after_work = now + timedelta(milliseconds=50)
+    with (
+        patch.object(scheduler_run, "_sleep_until_next_second"),
+        patch.object(scheduler_run, "datetime") as clock,
+        patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError) as sleep,
+    ):
+        clock.now.side_effect = [now, now, after_work]
+        with pytest.raises(asyncio.CancelledError):
+            await loop.run(loop_interval=timedelta(milliseconds=interval_ms))
+        sleep.assert_awaited_once_with(expected_delay)
