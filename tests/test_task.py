@@ -1,5 +1,5 @@
 import uuid
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import pytest
 from pydantic import BaseModel
@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from taskiq import serializers
 from taskiq.abc import AsyncResultBackend
 from taskiq.abc.serializer import TaskiqSerializer
+from taskiq.brokers.inmemory_broker import InmemoryResultBackend
 from taskiq.result import TaskiqResult
 from taskiq.task import AsyncTaskiqTask
 
@@ -68,3 +69,29 @@ async def test_res_parsing_success(serializer: TaskiqSerializer) -> None:
     sent_task = AsyncTaskiqTask(test_id, res_back, MyResult)
     parsed = await sent_task.wait_result()
     assert isinstance(parsed.return_value, MyResult)
+
+
+async def test_typed_reads_leave_the_cached_result_intact() -> None:
+    """Different handles can read different views of the same task result."""
+
+    class Name(BaseModel):
+        name: str
+
+    class Age(BaseModel):
+        age: int
+
+    backend: InmemoryResultBackend[Any] = InmemoryResultBackend()
+    payload = {"name": "test", "age": 10}
+    await backend.set_result(
+        "shared",
+        TaskiqResult(is_err=False, return_value=payload, execution_time=0.5),
+    )
+
+    first = await AsyncTaskiqTask("shared", backend, Name).get_result()
+    second = await AsyncTaskiqTask("shared", backend, Age).get_result()
+    raw = await AsyncTaskiqTask("shared", backend).get_result()
+
+    assert first.return_value == Name(name="test")
+    assert first.execution_time == 0.5
+    assert second.return_value == Age(age=10)
+    assert raw.return_value == payload
