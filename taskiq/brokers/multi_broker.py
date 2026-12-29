@@ -178,8 +178,9 @@ class MultiBroker(AsyncBroker):
         merged = merge_async_iterables(
             *(self._listen_one(inner_broker) for inner_broker in self.brokers),
         )
-        async for message in merged:
-            yield message
+        async with contextlib.aclosing(merged):
+            async for message in merged:
+                yield message
 
     async def _listen_one(
         self,
