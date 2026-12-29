@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from taskiq.abc.broker import AsyncBroker
 from taskiq.acks import AckController
 from taskiq.exceptions import NoResultError, TaskRejectedError
+from taskiq.labels import LabelType, prepare_label
 from taskiq.message import TaskiqMessage
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -57,7 +58,14 @@ class Context:
         requeue_count = int(self.message.labels.get("X-Taskiq-requeue", 0))
         requeue_count += 1
         self.message.labels["X-Taskiq-requeue"] = str(requeue_count)
-        await self.broker.kick(self.broker.formatter.dumps(self.message))
+        # The receiver decoded byte labels, but the next delivery will still
+        # expect base64. Keep the current task's labels in their decoded form.
+        labels = self.message.labels.copy()
+        for key, label_type in (self.message.labels_types or {}).items():
+            if label_type == LabelType.BYTES and isinstance(labels.get(key), bytes):
+                labels[key], _ = prepare_label(labels[key])
+        outgoing = self.message.model_copy(update={"labels": labels})
+        await self.broker.kick(self.broker.formatter.dumps(outgoing))
         raise NoResultError
 
     def reject(self) -> None:
