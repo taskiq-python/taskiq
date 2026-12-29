@@ -4,8 +4,9 @@ import logging
 import os
 import signal
 import sys
+import threading
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
-from multiprocessing import get_start_method, set_start_method
+from multiprocessing import get_start_method, parent_process, set_start_method
 from sys import platform
 from typing import Any
 
@@ -27,6 +28,41 @@ except ImportError:
     Observer = None  # type: ignore
 
 logger = logging.getLogger("taskiq.worker")
+
+# Extra time given to a worker process to exit on its own
+# after the broker shutdown timeout has elapsed.
+EXIT_GRACE_PERIOD = 1.0
+
+
+def force_exit_after(timeout: float) -> None:
+    """
+    Terminate the current process if it doesn't exit within the timeout.
+
+    A worker process that finished a graceful shutdown may still be kept alive.
+    A broker can leave a non-daemon thread behind, which makes the interpreter
+    wait for it at exit, or it can block the event loop in `shutdown`, which
+    makes `asyncio.wait_for` unable to fire. The process manager restarts
+    only dead workers, so such a worker would neither consume tasks
+    nor be restarted, for example after `--max-tasks-per-child` is reached.
+
+    The watchdog is a daemon thread, so it doesn't delay a process
+    that exits in time, and it keeps running while the interpreter
+    waits for non-daemon threads.
+
+    :param timeout: seconds to wait for the process to exit on its own.
+    """
+
+    def _exit() -> None:
+        logger.warning(
+            "Worker process didn't exit in %s seconds after shutdown. Forcing exit.",
+            timeout,
+        )
+        logging.shutdown()
+        os._exit(0)
+
+    watchdog = threading.Timer(timeout, _exit)
+    watchdog.daemon = True
+    watchdog.start()
 
 
 async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
@@ -54,6 +90,21 @@ async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
             exc,
             exc_info=True,
         )
+
+
+async def shutdown_worker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    Shutdown the broker and make sure that the worker process exits.
+
+    :param broker: current broker.
+    :param timeout: maximum amount of time to shutdown the broker.
+    """
+    # Only enforce the exit in a child process of the process manager.
+    # This can also run in the current process when `start_listen`
+    # is called directly, and such a process must never be killed.
+    if parent_process() is not None:
+        force_exit_after(timeout + EXIT_GRACE_PERIOD)
+    await shutdown_broker(broker, timeout)
 
 
 def get_receiver_type(args: WorkerArgs) -> type[Receiver]:
@@ -175,7 +226,7 @@ def start_listen(args: WorkerArgs) -> None:
             )
             loop.run_until_complete(receiver.listen(shutdown_event))
     finally:
-        loop.run_until_complete(shutdown_broker(broker, args.shutdown_timeout))
+        loop.run_until_complete(shutdown_worker(broker, args.shutdown_timeout))
 
 
 def run_worker(args: WorkerArgs) -> int | None:
