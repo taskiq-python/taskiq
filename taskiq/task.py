@@ -63,10 +63,9 @@ class AsyncTaskiqTask(Generic[_ReturnType]):
             )
             if self.return_type is not None:
                 try:
-                    res.return_value = parse_obj_as(
-                        self.return_type,
-                        res.return_value,
-                    )
+                    parsed = parse_obj_as(self.return_type, res.return_value)
+                    # Backends may return the same result object to other readers.
+                    return res.model_copy(update={"return_value": parsed})
                 except ValueError:
                     logger.warning("Cannot parse return type into %s", self.return_type)
             return res
