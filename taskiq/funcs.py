@@ -58,7 +58,7 @@ async def gather(
         for task in tasks:
             check_tasks.append(loop.create_task(check_task(task)))
         await asyncio.gather(*check_tasks)
-        if task_ids:
+        if task_keys:
             await asyncio.sleep(periodicity)
 
     return tuple(results[task_key] for task_key in ordered_keys)
