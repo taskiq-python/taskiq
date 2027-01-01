@@ -414,3 +414,130 @@ def test_positional_params_parsed_from_kwargs() -> None:
     )
     _helper(func, msg)
     assert msg.kwargs == {"a": 1, "b": 2}
+
+
+def test_annotated_varkwargs_values_parsed() -> None:
+    def func(**values: int) -> None:
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=[],
+        kwargs={"first": "1", "second": "2"},
+    )
+    _helper(func, msg)
+    assert msg.kwargs == {"first": 1, "second": 2}
+
+
+def test_varkwargs_respect_explicit_keyword_parameters() -> None:
+    def func(  # type: ignore[no-untyped-def]
+        pos: str,
+        /,
+        explicit: str,
+        *args: int,
+        flag,  # noqa: ANN001
+        **values: int,
+    ) -> None:
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=["10"],
+        kwargs={
+            "pos": "20",
+            "explicit": "30",
+            "flag": "40",
+            "args": "50",
+            "values": "60",
+        },
+    )
+    _helper(func, msg)
+    assert msg.args == ["10"]
+    assert msg.kwargs == {
+        "pos": 20,
+        "explicit": "30",
+        "flag": "40",
+        "args": 50,
+        "values": 60,
+    }
+
+
+def test_varkwargs_invalid_value_left_untouched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def func(**values: int) -> None:
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=[],
+        kwargs={"bad": "not-an-int", "good": "7"},
+    )
+    with caplog.at_level(logging.WARNING):
+        _helper(func, msg)
+    assert "Can't parse argument bad" in caplog.text
+    assert msg.kwargs == {"bad": "not-an-int", "good": 7}
+
+
+def test_unannotated_varkwargs_untouched() -> None:
+    def func(**values) -> None:  # type: ignore  # noqa: ANN003
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=[],
+        kwargs={"value": "7"},
+    )
+    _helper(func, msg)
+    assert msg.kwargs == {"value": "7"}
+
+
+def test_varkwargs_can_match_omitted_positional_only_parameter() -> None:
+    def func(pos: float = 0.0, /, **values: int) -> None:
+        pass
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=[],
+        kwargs={"pos": "20"},
+    )
+    _helper(func, msg)
+    assert msg.kwargs == {"pos": 20}
+    assert isinstance(msg.kwargs["pos"], int)
+
+
+@pytest.mark.parametrize(("args", "expected_code"), [([], 0), (["9"], 9)])
+def test_positional_only_name_in_typed_varkwargs(
+    args: list[str],
+    expected_code: int,
+) -> None:
+    def capture(code: int = 0, /, **labels: str) -> tuple[int, dict[str, str]]:
+        return code, labels
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=args,
+        kwargs={"code": "0017"},
+    )
+    _helper(capture, msg)
+    assert msg.args == ([expected_code] if args else [])
+    assert msg.kwargs == {"code": "0017"}
+    assert capture(*msg.args, **msg.kwargs) == (expected_code, {"code": "0017"})

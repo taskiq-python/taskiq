@@ -64,6 +64,39 @@ def _parse_kwarg(param_name: str, annot: Any, message: TaskiqMessage) -> None:
         )
 
 
+def _parse_positional(
+    param: inspect.Parameter,
+    annot: Any,
+    argnum: int,
+    message: TaskiqMessage,
+) -> None:
+    """Parse a positional-capable parameter from its actual binding."""
+    if argnum < len(message.args):
+        _parse_arg(param.name, annot, argnum, message)
+    elif param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+        _parse_kwarg(param.name, annot, message)
+
+
+def _parse_varkwargs(
+    signature: inspect.Signature,
+    annot: Any,
+    message: TaskiqMessage,
+) -> None:
+    """Parse keywords which cannot bind to explicit keyword parameters."""
+    keyword_params = {
+        name
+        for name, param in signature.parameters.items()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    for name in message.kwargs:
+        if name not in keyword_params:
+            _parse_kwarg(name, annot, message)
+
+
 def parse_params(
     signature: inspect.Signature | None,
     type_hints: dict[str, Any],
@@ -123,20 +156,16 @@ def parse_params(
             argnum += 1
             if annot is None:
                 continue
-            if argnum < len(message.args):
-                # This parameter was passed positionally.
-                _parse_arg(param_name, annot, argnum, message)
-            else:
-                # The parameter was passed as a kwarg or not at all.
-                _parse_kwarg(param_name, annot, message)
+            _parse_positional(param, annot, argnum, message)
         elif param.kind == inspect.Parameter.VAR_POSITIONAL:
             # All remaining positional arguments belong to *args.
             if annot is None:
                 continue
             for i in range(argnum + 1, len(message.args)):
                 _parse_arg(param_name, annot, i, message)
-        else:
-            # KEYWORD_ONLY and VAR_KEYWORD parameters are matched by name.
-            if annot is None or param.kind == inspect.Parameter.VAR_KEYWORD:
-                continue
-            _parse_kwarg(param_name, annot, message)
+        elif annot is not None:
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                _parse_varkwargs(signature, annot, message)
+            else:
+                # Keyword-only parameters are matched by name.
+                _parse_kwarg(param_name, annot, message)
