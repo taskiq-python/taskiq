@@ -519,3 +519,25 @@ def test_varkwargs_can_match_omitted_positional_only_parameter() -> None:
     _helper(func, msg)
     assert msg.kwargs == {"pos": 20}
     assert isinstance(msg.kwargs["pos"], int)
+
+
+@pytest.mark.parametrize(("args", "expected_code"), [([], 0), (["9"], 9)])
+def test_positional_only_name_in_typed_varkwargs(
+    args: list[str],
+    expected_code: int,
+) -> None:
+    def capture(code: int = 0, /, **labels: str) -> tuple[int, dict[str, str]]:
+        return code, labels
+
+    msg = TaskiqMessage(
+        task_id="test",
+        task_name="test",
+        labels={},
+        labels_types={},
+        args=args,
+        kwargs={"code": "0017"},
+    )
+    _helper(capture, msg)
+    assert msg.args == ([expected_code] if args else [])
+    assert msg.kwargs == {"code": "0017"}
+    assert capture(*msg.args, **msg.kwargs) == (expected_code, {"code": "0017"})
