@@ -217,9 +217,11 @@ class Receiver:
             if middleware.__class__.post_execute != TaskiqMiddleware.post_execute:
                 await maybe_awaitable(middleware.post_execute(taskiq_msg, result))
 
+        result_saved_or_skipped = isinstance(result.error, NoResultError)
         try:
-            if not isinstance(result.error, NoResultError):
+            if not result_saved_or_skipped:
                 await self.broker.result_backend.set_result(taskiq_msg.task_id, result)
+                result_saved_or_skipped = True
 
                 for middleware in reversed(self.broker.middlewares):
                     if middleware.__class__.post_save != TaskiqMiddleware.post_save:
@@ -230,7 +232,13 @@ class Receiver:
             if raise_err:
                 raise exc
 
-        if ack_time == AcknowledgeType.WHEN_SAVED and ack_controller.is_ackable:
+        # The result may have failed to persist even if raise_err is False.
+        # A post_save failure does not undo a successful result write.
+        if (
+            ack_time == AcknowledgeType.WHEN_SAVED
+            and ack_controller.is_ackable
+            and result_saved_or_skipped
+        ):
             await ack_controller.ack()
 
     def _get_ack_time(self, message: TaskiqMessage) -> AcknowledgeType:
