@@ -534,6 +534,133 @@ async def test_task_ack_type_when_saved_overrides_worker_ack_type() -> None:
     assert events == ["task", "post_execute", "save", "post_save", "ack"]
 
 
+@pytest.mark.parametrize(
+    ("ack_type", "expected"),
+    [
+        (AcknowledgeType.WHEN_RECEIVED, ["ack", "task", "post_execute", "save"]),
+        (AcknowledgeType.WHEN_EXECUTED, ["task", "ack", "post_execute", "save"]),
+        (AcknowledgeType.WHEN_SAVED, ["task", "post_execute", "save"]),
+        (AcknowledgeType.MANUAL, ["task", "post_execute", "save"]),
+    ],
+)
+@pytest.mark.parametrize("raise_err", [True, False])
+async def test_result_save_failure_ack(
+    ack_type: AcknowledgeType,
+    expected: list[str],
+    raise_err: bool,
+) -> None:
+    """Do not acknowledge a failed result write in when_saved mode."""
+    events: list[str] = []
+
+    class FailingBackend(_EventResultBackend):
+        async def set_result(self, task_id: str, result: TaskiqResult[Any]) -> None:
+            self.events.append("save")
+            raise RuntimeError("result backend is unavailable")
+
+    backend = FailingBackend(events)
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(backend)
+        .with_middlewares(_EventMiddleware(events))
+    )
+
+    @broker.task
+    async def my_task() -> int:
+        events.append("task")
+        return 1
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=ack_type)
+    message = AckableMessage(
+        data=broker.formatter.dumps(my_task.kicker()._prepare_message()).message,
+        ack=ack_callback,
+    )
+    if raise_err:
+        with pytest.raises(RuntimeError, match="result backend is unavailable"):
+            await receiver.callback(message, raise_err=True)
+    else:
+        await receiver.callback(message)
+    assert not backend.results
+    assert events == expected
+
+
+@pytest.mark.parametrize("raise_err", [True, False])
+async def test_post_save_failure_ack(raise_err: bool) -> None:
+    """An already persisted result retains existing post-save failure behavior."""
+    events: list[str] = []
+
+    class FailingMiddleware(_EventMiddleware):
+        def post_save(
+            self,
+            message: TaskiqMessage,
+            result: TaskiqResult[Any],
+        ) -> None:
+            self.events.append("post_save")
+            raise RuntimeError("post-save hook failed")
+
+    backend = _EventResultBackend(events)
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(backend)
+        .with_middlewares(FailingMiddleware(events))
+    )
+
+    @broker.task
+    async def my_task() -> int:
+        events.append("task")
+        return 1
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=AcknowledgeType.WHEN_SAVED)
+    message = AckableMessage(
+        data=broker.formatter.dumps(my_task.kicker()._prepare_message()).message,
+        ack=ack_callback,
+    )
+    if raise_err:
+        with pytest.raises(RuntimeError, match="post-save hook failed"):
+            await receiver.callback(message, raise_err=True)
+    else:
+        await receiver.callback(message)
+    assert len(backend.results) == 1
+    expected = ["task", "post_execute", "save", "post_save"]
+    if not raise_err:
+        expected.append("ack")
+    assert events == expected
+
+
+async def test_when_saved_ack_without_result() -> None:
+    """An explicitly skipped result must not leave messages unacknowledged."""
+    events: list[str] = []
+    backend = _EventResultBackend(events)
+    broker = (
+        InMemoryBroker()
+        .with_result_backend(backend)
+        .with_middlewares(_EventMiddleware(events))
+    )
+
+    @broker.task
+    async def my_task() -> int:
+        events.append("task")
+        raise NoResultError
+
+    def ack_callback() -> None:
+        events.append("ack")
+
+    receiver = get_receiver(broker, ack_type=AcknowledgeType.WHEN_SAVED)
+    await receiver.callback(
+        AckableMessage(
+            data=broker.formatter.dumps(my_task.kicker()._prepare_message()).message,
+            ack=ack_callback,
+        ),
+    )
+    assert not backend.results
+    assert events == ["task", "post_execute", "ack"]
+
+
 async def test_worker_ack_type_is_used_without_task_ack_type() -> None:
     """Worker-level ack_type is used when the task has no ack_type label."""
     events: list[str] = []
