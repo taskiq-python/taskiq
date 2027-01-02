@@ -312,8 +312,10 @@ class AsyncBroker(ABC):
             def inner(
                 func: Callable[_FuncParams, _ReturnType],
             ) -> AsyncTaskiqDecoratedTask[_FuncParams, _ReturnType]:
-                nonlocal inner_task_name
-                if inner_task_name is None:
+                # The decorator can be applied to several functions,
+                # so the generated name must not leak to the next one.
+                func_task_name = inner_task_name
+                if func_task_name is None:
                     fmodule = func.__module__
                     if fmodule == "__main__":  # pragma: no cover
                         fmodule = ".".join(
@@ -324,7 +326,7 @@ class AsyncBroker(ABC):
                     fname = func.__name__
                     if fname == "<lambda>":
                         fname = f"lambda_{uuid4().hex}"
-                    inner_task_name = f"{fmodule}:{fname}"
+                    func_task_name = f"{fmodule}:{fname}"
                 wrapper = wraps(func)
 
                 sign = get_type_hints(func)
@@ -337,7 +339,7 @@ class AsyncBroker(ABC):
                         broker=self,
                         original_func=func,
                         labels=inner_labels,
-                        task_name=inner_task_name,
+                        task_name=func_task_name,
                         return_type=return_type,  # type: ignore
                     ),
                 )

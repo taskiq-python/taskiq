@@ -4,6 +4,7 @@ from copy import copy
 import pytest
 
 from taskiq.abc.broker import AsyncBroker
+from taskiq.brokers.inmemory_broker import InMemoryBroker
 from taskiq.decor import AsyncTaskiqDecoratedTask
 from taskiq.events import TaskiqEvents
 from taskiq.message import BrokerMessage
@@ -66,6 +67,46 @@ def test_decorator_with_labels_success() -> None:
         "label1": 1,
         "label2": 2,
     }
+
+
+def test_decorator_reused_for_several_functions() -> None:
+    """Test that every function gets its own name if the decorator is reused."""
+    tbrok = _TestBroker()
+    retried_task = tbrok.task(retry_on_error=True)
+
+    @retried_task
+    async def first() -> None:
+        """Some test function."""
+
+    @retried_task
+    async def second() -> None:
+        """Some other test function."""
+
+    assert first.task_name == f"{__name__}:first"
+    assert second.task_name == f"{__name__}:second"
+    assert tbrok.find_task(first.task_name) is first
+    assert tbrok.find_task(second.task_name) is second
+
+
+async def test_reused_decorator_runs_the_sent_task() -> None:
+    """Test that kiq runs the function it was called on."""
+    broker = InMemoryBroker(await_inplace=True)
+    retried_task = broker.task(retry_on_error=True)
+
+    @retried_task
+    async def first() -> str:
+        return "first"
+
+    @retried_task
+    async def second() -> str:
+        return "second"
+
+    async with broker:
+        first_result = await (await first.kiq()).wait_result(timeout=1)
+        second_result = await (await second.kiq()).wait_result(timeout=1)
+
+    assert first_result.return_value == "first"
+    assert second_result.return_value == "second"
 
 
 def test_kicker_labels_modification() -> None:
